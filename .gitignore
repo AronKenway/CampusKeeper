@@ -1,0 +1,38 @@
+# Python / PyInstaller artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+patch_build/
+patch_dist/
+release_output/
+*.egg-info/
+
+# Packaged portable & upgrade bundles
+CampusKeeperPortable/
+CampusKeeperClientPortable/
+CampusKeeperClientPortable_*/
+*.zip
+*.exe
+*.msi
+
+# Runtime logs, locks, local encrypted stores & test dumps
+*.log
+log_date.txt
+*.dat
+*.lock
+drivers/
+*.spec
+*.png
+gui_patch_*/
+proxy_patch_*/
+standalone_patch_*/
+patch_test_*/
+
+# IDE / local tooling
+.codegraph/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
