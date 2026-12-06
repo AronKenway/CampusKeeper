@@ -3,6 +3,7 @@ import secrets
 import sys
 import threading
 import time
+import urllib.parse
 from collections import deque
 from datetime import datetime, timedelta
 
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 import campus_keeper as core
+import lan_coordinator
 import privacy_guard
 import rotation_engine
 import updater
@@ -54,7 +56,7 @@ from wifi_manager import NativeWifi, WifiError
 from wifi_page import WifiPage
 
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 ACTION_LABELS = {
     "rotate": "立即轮替", "reauth": "重新认证", "check": "立即检查",
     "diagnostics": "隐私与诊断", "update_driver": "检查并更新驱动",
@@ -192,6 +194,7 @@ class MaintenanceWorker(QThread):
         self._last_traffic_sample = None
         self._offline_debounce_seconds = 1.5
         self._rng = secrets.SystemRandom()
+        self.lan_coop = lan_coordinator.LanCoordinator(app_version=APP_VERSION)
 
     def request_doh(self, preset_key: str | None):
         with self._action_lock:
@@ -238,51 +241,56 @@ class MaintenanceWorker(QThread):
                 if isinstance(action, tuple) and action[0] == "wifi_connect":
                     action[1].password = ""
             self._actions.clear()
+        self.lan_coop.stop()
 
     def run(self):
-        while True:
-            with self._action_lock:
-                if self._stop_event.is_set():
-                    return
-                self._wake_event.clear()
-                action = self._actions.popleft() if self._actions else "cycle"
-                cancel = self._active_cancel = threading.Event()
-                self._active_action = action if isinstance(action, str) else action[0]
-
-            report = isinstance(action, str) and action in ACTION_LABELS
-            outcome = "finished"
-            if report:
-                self.action_state.emit(action, "running")
-            try:
-                with core.interruptible_maintenance(cancel):
-                    core.maintenance_checkpoint()
-                    self._perform(action)
-            except core.MaintenanceCancelled:
-                outcome = "cancelled"
-                core.logger.info("当前操作已让出，正在切换维护任务。")
-            except Exception as exc:
-                outcome = "failed"
-                core.logger.exception("客户端维护线程异常：%s", exc)
-                self.status_changed.emit(
-                    {
-                        "kind": "error",
-                        "headline": "自动维护发生异常",
-                        "message": str(exc),
-                    }
-                )
-
-            finally:
+        self.lan_coop.start()
+        try:
+            while True:
                 with self._action_lock:
-                    self._active_action = self._active_cancel = None
-                    self._rotating = False
-                    pending = bool(self._actions)
-                if report:
-                    self.action_state.emit(action, outcome)
+                    if self._stop_event.is_set():
+                        return
+                    self._wake_event.clear()
+                    action = self._actions.popleft() if self._actions else "cycle"
+                    cancel = self._active_cancel = threading.Event()
+                    self._active_action = action if isinstance(action, str) else action[0]
 
-            if pending:
-                continue
-            timeout = self._wait_interval()
-            self._wake_event.wait(timeout)
+                report = isinstance(action, str) and action in ACTION_LABELS
+                outcome = "finished"
+                if report:
+                    self.action_state.emit(action, "running")
+                try:
+                    with core.interruptible_maintenance(cancel):
+                        core.maintenance_checkpoint()
+                        self._perform(action)
+                except core.MaintenanceCancelled:
+                    outcome = "cancelled"
+                    core.logger.info("当前操作已让出，正在切换维护任务。")
+                except Exception as exc:
+                    outcome = "failed"
+                    core.logger.exception("客户端维护线程异常：%s", exc)
+                    self.status_changed.emit(
+                        {
+                            "kind": "error",
+                            "headline": "自动维护发生异常",
+                            "message": str(exc),
+                        }
+                    )
+
+                finally:
+                    with self._action_lock:
+                        self._active_action = self._active_cancel = None
+                        self._rotating = False
+                        pending = bool(self._actions)
+                    if report:
+                        self.action_state.emit(action, outcome)
+
+                if pending:
+                    continue
+                timeout = self._wait_interval()
+                self._wake_event.wait(timeout)
+        finally:
+            self.lan_coop.stop()
 
     def _wait_interval(self):
         settings = self.settings_store.load()
@@ -317,6 +325,7 @@ class MaintenanceWorker(QThread):
             "portal": "检测中",
             "account": "未确认",
             "next_rotation": "-",
+            "lan_role": "-",
             "last_result": "-",
             "maintenance": "运行中",
         }
@@ -687,9 +696,44 @@ class MaintenanceWorker(QThread):
                 headline="WiFi 网络正常" if external_ok else "WiFi 已连接，外网不可用",
                 message=wifi_target["ssid"], adapter=adapter_label, ipv4=source_ip,
                 external="正常" if external_ok else "失败", portal="未启用校园网认证",
-                account="不使用号池", next_rotation="未启用", maintenance="运行中",
+                account="不使用号池", next_rotation="未启用", lan_role="普通 WiFi", maintenance="运行中",
             )
             return
+
+        portal_host = (urllib.parse.urlparse(core.PORTAL_HOME_URL).hostname or "").strip().lower()
+        client_role = settings.get("client_role", "auto")
+
+        # Privacy-only mode: roommate/device without an account pool (DoH + LAN observer, never touches portal login).
+        if client_role == "privacy_only":
+            external_ok = core.strict_external_net_ok(source_ip)
+            self.lan_coop.update_local_state(
+                enabled=settings.get("lan_coop_enabled", True),
+                source_ip=source_ip,
+                interface_index=interface.get("interface_index"),
+                portal_host=portal_host,
+                node_name=settings.get("lan_node_name", ""),
+                role_pref="privacy_only",
+                secret=settings.get("lan_coop_secret", ""),
+                can_maintain=False,
+                online=external_ok,
+                portal_auth=False,
+            )
+            lan_decision = self.lan_coop.evaluate()
+            self._status(
+                kind="online" if external_ok else "offline",
+                headline=f"{network_label} 仅隐私守护运行中" if external_ok else f"{network_label} 外网未连接（仅隐私守护）",
+                message=f"{lan_decision.summary}；本机不参与校园网登录或轮替",
+                adapter=adapter_label,
+                ipv4=source_ip,
+                external="正常" if external_ok else "失败",
+                portal="已跳过（仅隐私模式）",
+                account="不使用号池",
+                next_rotation="未启用",
+                lan_role=lan_decision.summary,
+                maintenance="仅隐私守护",
+            )
+            return
+
         core.maintenance_checkpoint()
         portal = core.get_portal_session_state(source_ip)
         external_ok = core.strict_external_net_ok(source_ip)
@@ -736,28 +780,56 @@ class MaintenanceWorker(QThread):
             state["last_rotation_date"] = now.date().isoformat()
             self.state_store.save(state)
 
+        enabled_accounts = [item for item in accounts if item.enabled]
+        has_accounts = bool(enabled_accounts)
+
+        # LAN peer coordination & leader-standby election (prevents multi-PC account fighting on shared WiFi).
+        self.lan_coop.update_local_state(
+            enabled=settings.get("lan_coop_enabled", True),
+            source_ip=source_ip,
+            interface_index=interface.get("interface_index"),
+            portal_host=portal_host,
+            node_name=settings.get("lan_node_name", ""),
+            role_pref=client_role,
+            secret=settings.get("lan_coop_secret", ""),
+            can_maintain=has_accounts and settings.get("maintenance_enabled", True),
+            online=external_ok,
+            portal_auth=(portal.authenticated is True),
+        )
+        lan_decision = self.lan_coop.evaluate()
+        lan_role_label = lan_decision.summary
+        if lan_decision.effective_role == "leader_failover":
+            core.logger.warning("局域网原主节点长时间未恢复外网，本机自动接管维护。")
+
         due = self._rotation_due(settings, state, now)
         if due and self._next_rotation_retry and now < self._next_rotation_retry:
             due = False
 
         # Idle-window traffic guard for scheduled rotation (only when currently online).
         idle_deferred_until = None
-        if due and external_ok and action == "cycle":
+        if due and external_ok and action == "cycle" and lan_decision.should_maintain:
             busy, defer_deadline = self._is_adapter_busy_for_rotation(interface.get("interface_index", 0), settings, now)
             if busy:
                 due = False
                 idle_deferred_until = defer_deadline
 
-        enabled_accounts = [item for item in accounts if item.enabled]
-        has_accounts = bool(enabled_accounts)
+        # In LAN standby mode (another healthy maintainer is active), yield automatic auth & rotation!
+        lan_standby = (lan_decision.effective_role == "standby")
+        if lan_standby and action == "cycle":
+            due = False
+
         next_rotation_label = (
-            rotation_engine.format_next_rotation_label(settings, state, now, idle_deferred_until=idle_deferred_until)
-            if len(enabled_accounts) >= 2
-            else ("仅 1 个启用账号（无法轮替）" if len(enabled_accounts) == 1 else "未配置账号")
+            "热备待命中（由主节点轮替）"
+            if lan_standby
+            else (
+                rotation_engine.format_next_rotation_label(settings, state, now, idle_deferred_until=idle_deferred_until)
+                if len(enabled_accounts) >= 2
+                else ("仅 1 个启用账号（无法轮替）" if len(enabled_accounts) == 1 else "未配置账号")
+            )
         )
 
-        should_rotate = has_accounts and (action == "rotate" or (due and action != "check"))
-        should_reauth = has_accounts and (action == "reauth" or (not external_ok and action != "check"))
+        should_rotate = has_accounts and (action == "rotate" or (due and action != "check" and lan_decision.should_maintain))
+        should_reauth = has_accounts and (action == "reauth" or (not external_ok and action != "check" and lan_decision.should_maintain))
 
         # Gentle capped backoff when offline retries failed (never permanently gives up!).
         if (should_rotate or should_reauth) and not manual_action:
@@ -865,6 +937,7 @@ class MaintenanceWorker(QThread):
                     portal="已认证" if portal.authenticated else "未确认",
                     account=self._account_label(state, accounts),
                     next_rotation=refreshed_next,
+                    lan_role=lan_role_label,
                     last_result=message,
                 )
             else:
@@ -880,6 +953,7 @@ class MaintenanceWorker(QThread):
                     portal=portal.message,
                     account="等待重试",
                     next_rotation=next_rotation_label,
+                    lan_role=lan_role_label,
                     last_result=message,
                     maintenance=f"约 {backoff_sec} 秒后重试",
                 )
@@ -891,7 +965,9 @@ class MaintenanceWorker(QThread):
             account_label = self._account_label(state, accounts) if portal.authenticated else "状态未知"
             headline = f"{network_label} 网络正常"
             message = portal.message
-            if not has_accounts:
+            if lan_standby:
+                message = f"{lan_role_label}；主节点离线时将自动无缝接管"
+            elif not has_accounts:
                 message = f"当前 {network_label} 网络可用；没有启用账号，无法自动登录或轮替"
             elif idle_deferred_until is not None:
                 message = f"轮替时间已到，检测到当前网络活跃，将在空闲时自动切换（最晚 {idle_deferred_until.strftime('%H:%M')}）"
@@ -905,20 +981,28 @@ class MaintenanceWorker(QThread):
                 portal="已认证" if portal.authenticated is True else "状态未知",
                 account=account_label,
                 next_rotation=next_rotation_label,
-                maintenance="运行中" if has_accounts else "等待配置账号",
+                lan_role=lan_role_label,
+                maintenance="热备待命" if lan_standby else ("运行中" if has_accounts else "等待配置账号"),
             )
         else:
             self._consecutive_online_cycles = 0
+            msg = (
+                f"{lan_role_label}；等待主节点恢复（超时后自动接管）"
+                if lan_standby
+                else ("没有启用账号可用于自动登录" if not has_accounts else "等待下一次认证尝试")
+            )
             self._status(
                 kind="error",
                 headline=f"{network_label} 网络未认证",
-                message="没有启用账号可用于自动登录" if not has_accounts else "等待下一次认证尝试",
+                message=msg,
                 adapter=adapter_label,
                 ipv4=source_ip,
                 external="失败",
                 portal=portal.message,
                 account="未登录",
                 next_rotation=next_rotation_label,
+                lan_role=lan_role_label,
+                maintenance="热备守望中" if lan_standby else "运行中",
             )
 
     def _collect_diagnostics(self, update_driver: bool):
@@ -991,6 +1075,10 @@ class MaintenanceWorker(QThread):
             result.update(privacy_guard.build_privacy_audit(interface, settings, accounts))
         except Exception as exc:
             result["privacy_dns"] = f"隐私检测异常：{exc}"
+        try:
+            result.update(self.lan_coop.diagnostics_summary())
+        except Exception as exc:
+            result["lan_coop_status"] = f"局域网协作状态异常：{exc}"
 
         startup = get_autostart_status()
         result["autostart"] = startup.get("message", "未知")
@@ -1204,6 +1292,7 @@ class MainWindow(QMainWindow):
         self.status_values = {}
         fields = [
             ("maintenance", "自动维护"),
+            ("lan_role", "协作角色"),
             ("adapter", "维护网卡"),
             ("ipv4", "IPv4"),
             ("external", "外网连接"),
@@ -1380,6 +1469,33 @@ class MainWindow(QMainWindow):
         basic_form.addRow("", self.close_to_tray_check)
         layout.addWidget(basic_box)
 
+        # Section 1.5: LAN multi-PC collaboration & client role
+        lan_box = QFrame()
+        lan_box.setObjectName("section")
+        lan_form = QFormLayout(lan_box)
+        lan_form.setContentsMargins(20, 16, 20, 16)
+        lan_form.setSpacing(12)
+
+        self.client_role_combo = QComboBox()
+        for role_key, role_label in lan_coordinator.CLIENT_ROLES.items():
+            self.client_role_combo.addItem(role_label, role_key)
+        self.client_role_combo.currentIndexChanged.connect(self._sync_rotation_controls)
+
+        self.lan_coop_check = QCheckBox("开启局域网协作（同 WiFi 自动检测在线维护者，防止多人抢号/重复轮替）")
+        self.lan_node_name_edit = QLineEdit()
+        self.lan_node_name_edit.setPlaceholderText(lan_coordinator.default_node_name())
+        self.lan_node_name_edit.setToolTip("显示在室友客户端里的本机名称，留空默认使用计算机名。")
+        self.lan_secret_edit = QLineEdit()
+        self.lan_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.lan_secret_edit.setPlaceholderText("可选：留空则同 WiFi 自动互认；填写相同口令则仅限自己人互认")
+        self.lan_secret_edit.setToolTip("使用 HMAC-SHA256 校验局域网心跳，防止陌生设备干扰；同一宿舍填相同口令即可。")
+
+        lan_form.addRow("本机运行角色", self.client_role_combo)
+        lan_form.addRow("防抢号协作", self.lan_coop_check)
+        lan_form.addRow("本机节点名称", self.lan_node_name_edit)
+        lan_form.addRow("协作口令 (可选)", self.lan_secret_edit)
+        layout.addWidget(lan_box)
+
         # Section 2: Smart anti-pattern rotation strategy
         rot_box = QFrame()
         rot_box.setObjectName("section")
@@ -1512,12 +1628,16 @@ class MainWindow(QMainWindow):
         return page
 
     def _sync_rotation_controls(self):
+        privacy_only = self.client_role_combo.currentData() == "privacy_only"
         mode = self.rotation_mode_combo.currentData()
-        self.rotation_time_edit.setEnabled(mode in ("daily_fixed", "daily_window"))
-        self.rotation_window_spin.setEnabled(mode == "daily_window")
-        self.rotation_interval_spin.setEnabled(mode == "interval")
-        self.rotation_jitter_spin.setEnabled(mode == "interval")
-        idle_on = self.idle_rotation_check.isChecked()
+        self.rotation_mode_combo.setEnabled(not privacy_only)
+        self.rotation_strategy_combo.setEnabled(not privacy_only)
+        self.rotation_time_edit.setEnabled((not privacy_only) and mode in ("daily_fixed", "daily_window"))
+        self.rotation_window_spin.setEnabled((not privacy_only) and mode == "daily_window")
+        self.rotation_interval_spin.setEnabled((not privacy_only) and mode == "interval")
+        self.rotation_jitter_spin.setEnabled((not privacy_only) and mode == "interval")
+        self.idle_rotation_check.setEnabled(not privacy_only)
+        idle_on = (not privacy_only) and self.idle_rotation_check.isChecked()
         self.idle_threshold_spin.setEnabled(idle_on)
         self.idle_defer_spin.setEnabled(idle_on)
 
@@ -1762,6 +1882,13 @@ class MainWindow(QMainWindow):
         self.worker.request("rotate" if was_active and not account.enabled and remaining else "check")
 
     def confirm_manual_rotation(self):
+        if self.settings.get("client_role") == "privacy_only":
+            QMessageBox.information(
+                self,
+                "仅隐私守护模式",
+                "当前本机处于「仅隐私守护模式」，不会执行校园网登录或轮替。\n如需参与轮替，请在「设置 → 本机运行角色」中切换为自动主备协作。",
+            )
+            return
         if self._feedback_action == "rotate":
             self.statusBar().showMessage("立即轮替已受理，请等待当前网络操作收尾。")
             return
@@ -1829,6 +1956,10 @@ class MainWindow(QMainWindow):
         self.interval_spin.setValue(settings["check_interval"])
         self.portal_url_edit.setText(settings.get("portal_url", "http://10.4.66.2"))
         self.auto_update_check.setChecked(settings.get("auto_check_updates", True))
+        self.client_role_combo.setCurrentIndex(max(0, self.client_role_combo.findData(settings.get("client_role", "auto"))))
+        self.lan_coop_check.setChecked(settings.get("lan_coop_enabled", True))
+        self.lan_node_name_edit.setText(settings.get("lan_node_name", ""))
+        self.lan_secret_edit.setText(settings.get("lan_coop_secret", ""))
         value = QTime.fromString(settings["rotation_time"], "HH:mm")
         self.rotation_time_edit.setTime(value if value.isValid() else QTime(0, 0))
         self.rotation_mode_combo.setCurrentIndex(max(0, self.rotation_mode_combo.findData(settings["rotation_mode"])))
@@ -1859,6 +1990,10 @@ class MainWindow(QMainWindow):
             "check_interval": self.interval_spin.value(),
             "portal_url": portal_url,
             "auto_check_updates": self.auto_update_check.isChecked(),
+            "client_role": self.client_role_combo.currentData(),
+            "lan_coop_enabled": self.lan_coop_check.isChecked(),
+            "lan_node_name": self.lan_node_name_edit.text().strip(),
+            "lan_coop_secret": self.lan_secret_edit.text().strip(),
             "rotation_time": self.rotation_time_edit.time().toString("HH:mm"),
             "rotation_mode": self.rotation_mode_combo.currentData(),
             "rotation_strategy": self.rotation_strategy_combo.currentData(),
@@ -2131,6 +2266,8 @@ class MainWindow(QMainWindow):
     def update_diagnostics(self, result: dict):
         labels = {
             "app_version": "客户端版本",
+            "lan_coop_status": "局域网协作状态",
+            "lan_peers": "同 WiFi 发现节点",
             "privacy_dns": "DNS 隐私状态",
             "privacy_dns_tip": "DNS 加固建议",
             "privacy_tunnel": "加密隧道检测",

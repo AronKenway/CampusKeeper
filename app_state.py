@@ -11,6 +11,10 @@ DEFAULT_SETTINGS = {
     "check_interval": 20,
     "portal_url": "http://10.4.66.2",
     "auto_check_updates": True,
+    "client_role": "auto",  # auto | prefer_leader | standby_only | privacy_only
+    "lan_coop_enabled": True,
+    "lan_node_name": "",
+    "lan_coop_secret": "",
     "rotation_time": "00:00",
     "rotation_mode": "daily_fixed",  # daily_fixed | daily_window | interval
     "rotation_strategy": "sequential",  # sequential | shuffle | lru
@@ -104,11 +108,16 @@ class SettingsStore(JsonStore):
         value["rotation_jitter_minutes"] = max(0, min(180, int(value.get("rotation_jitter_minutes", 30))))
         value["idle_threshold_kbps"] = max(8, min(1024, int(value.get("idle_threshold_kbps", 64))))
         value["idle_max_defer_minutes"] = max(5, min(180, int(value.get("idle_max_defer_minutes", 30))))
+        if value.get("client_role") not in ("auto", "prefer_leader", "standby_only", "privacy_only"):
+            value["client_role"] = "auto"
+        value["lan_node_name"] = str(value.get("lan_node_name") or "").strip()[:32]
+        value["lan_coop_secret"] = str(value.get("lan_coop_secret") or "").strip()[:64]
         for key in (
             "maintenance_enabled",
             "close_to_tray",
             "autostart",
             "auto_check_updates",
+            "lan_coop_enabled",
             "idle_rotation_enabled",
             "adaptive_probe",
             "privacy_log_mode",
