@@ -110,6 +110,17 @@ class UpdaterTests(unittest.TestCase):
         with self.assertRaises(updater.UpdateError):
             updater._validate_https_url("http://example.com/update.zip")
 
+    def test_close_event_accepts_when_really_quit_is_set(self):
+        from types import SimpleNamespace
+        import campus_keeper_app as app_mod
+
+        fake_win = SimpleNamespace(_really_quit=True, settings={"close_to_tray": True})
+        fake_event = mock.Mock()
+
+        app_mod.MainWindow.closeEvent(fake_win, fake_event)
+        fake_event.accept.assert_called_once()
+        fake_event.ignore.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

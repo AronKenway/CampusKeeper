@@ -56,7 +56,7 @@ from wifi_manager import NativeWifi, WifiError
 from wifi_page import WifiPage
 
 
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 ACTION_LABELS = {
     "rotate": "立即轮替", "reauth": "重新认证", "check": "立即检查",
     "diagnostics": "隐私与诊断", "update_driver": "检查并更新驱动",
@@ -2207,7 +2207,10 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._on_update_download_failed(f"启动升级器失败：{exc}")
             return
+        self._updating_exit = True
         self.quit_app()
+        # Hard failsafe during auto-update so the detached upgrader never times out waiting for exit.
+        QTimer.singleShot(4000, lambda: os._exit(0))
 
     def _on_update_download_failed(self, error_msg: str):
         self.update_progress.setVisible(False)
@@ -2369,7 +2372,10 @@ class MainWindow(QMainWindow):
         self.move(frame.topLeft())
 
     def closeEvent(self, event):
-        if not self._really_quit and self.settings_store.load().get("close_to_tray", True):
+        if self._really_quit:
+            event.accept()
+            return
+        if self.settings.get("close_to_tray", True):
             event.ignore()
             self.hide()
             self.tray.showMessage(
@@ -2391,13 +2397,27 @@ class MainWindow(QMainWindow):
         if not self.worker.isRunning():
             self.finish_quit()
         else:
-            QTimer.singleShot(5000, self.finish_quit)
+            QTimer.singleShot(3000, self.finish_quit)
 
     def finish_quit(self):
         if not self._really_quit:
             return
         self.tray.hide()
-        QApplication.instance().quit()
+        if hasattr(self, "_wakeup_server") and self._wakeup_server is not None:
+            try:
+                self._wakeup_server.close()
+            except Exception:
+                pass
+        app_inst = QApplication.instance()
+        lock = getattr(app_inst, "instance_lock", None)
+        if lock is not None:
+            try:
+                lock.unlock()
+            except Exception:
+                pass
+        self.hide()
+        if app_inst is not None:
+            app_inst.exit(0)
 
 
 def main():
