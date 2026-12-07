@@ -10,8 +10,19 @@ import re
 import socket
 import struct
 import subprocess
+import sys
 import winreg
 from typing import Any
+
+
+def windows_supports_native_doh() -> bool:
+    """Return True on Windows 11 / Server 2022+ (build >= 22000) where OS native DoH is supported."""
+    if os.name != "nt":
+        return False
+    try:
+        return int(sys.getwindowsversion().build) >= 22000
+    except Exception:
+        return False
 
 
 # Windows IP Helper constants
@@ -585,6 +596,15 @@ def inspect_adapter_dns_privacy(adapter: dict[str, Any] | None) -> dict[str, Any
         }
 
     if cleartext_private:
+        if not windows_supports_native_doh():
+            return {
+                "status": "risk",
+                "summary": f"明文内网 DNS（{', '.join(cleartext_private)}）— Windows 10 不支持系统原生 DoH",
+                "dns_servers": dns_servers,
+                "doh_enabled": False,
+                "campus_cleartext_dns": True,
+                "recommendation": "建议点击「配置加密 DNS (DoH)」先改用公共 DNS 避开学校内网 DNS，并在 Edge/Chrome 浏览器「设置 → 安全性 → 使用安全 DNS」中开启 DoH",
+            }
         return {
             "status": "risk",
             "summary": f"明文内网 DNS（{', '.join(cleartext_private)}）— 域名查询对学校可见",
@@ -595,6 +615,15 @@ def inspect_adapter_dns_privacy(adapter: dict[str, Any] | None) -> dict[str, Any
         }
 
     if cleartext_public:
+        if not windows_supports_native_doh():
+            return {
+                "status": "partial",
+                "summary": f"公共 DNS（{', '.join(cleartext_public)}）— Windows 10 需在浏览器开启 DoH",
+                "dns_servers": dns_servers,
+                "doh_enabled": False,
+                "campus_cleartext_dns": False,
+                "recommendation": "已避开学校内网 DNS；因 Windows 10 无系统级原生 DoH，请在 Edge/Chrome「设置 → 安全性 → 使用安全 DNS」中开启 DoH",
+            }
         can_upgrade = [ip for ip in cleartext_public if ip in known_templates or ip in KNOWN_PUBLIC_DOH_IPS]
         return {
             "status": "warning",
@@ -624,7 +653,7 @@ def _ps_quote(value: str) -> str:
 
 
 def build_apply_doh_script(interface_index: int, preset_key: str) -> str:
-    """Build an elevated PowerShell script to configure IPv4 DNS + Windows 11 DoH."""
+    """Build an elevated PowerShell script to configure IPv4 DNS + Windows 11 DoH (with Win10 fallback)."""
     if preset_key not in DOH_PRESETS:
         raise ValueError(f"未知 DoH 预设：{preset_key}")
     preset = DOH_PRESETS[preset_key]
@@ -633,15 +662,26 @@ def build_apply_doh_script(interface_index: int, preset_key: str) -> str:
     lines = [
         "$ErrorActionPreference = 'Stop'",
         f"Set-DnsClientServerAddress -InterfaceIndex {int(interface_index)} -ServerAddresses @({ip_array})",
+        "$ckStatus = 'OK:DOH_ENABLED'",
+        "if (Get-Command Add-DnsClientDohServerAddress -ErrorAction SilentlyContinue) {",
     ]
     for ip, template in preset["servers"]:
         lines.append(
-            f"try {{ Remove-DnsClientDohServerAddress -ServerAddress {_ps_quote(ip)} -ErrorAction SilentlyContinue }} catch {{}}"
+            f"  try {{ Remove-DnsClientDohServerAddress -ServerAddress {_ps_quote(ip)} -ErrorAction SilentlyContinue }} catch {{}}"
         )
         lines.append(
-            f"Add-DnsClientDohServerAddress -ServerAddress {_ps_quote(ip)} -DohTemplate {_ps_quote(template)} "
+            f"  Add-DnsClientDohServerAddress -ServerAddress {_ps_quote(ip)} -DohTemplate {_ps_quote(template)} "
             f"-AllowFallbackToUdp $false -AutoUpgrade $true"
         )
+    lines.append("} else {")
+    lines.append("  $netshOk = $true")
+    for ip, template in preset["servers"]:
+        lines.append(
+            f"  & netsh.exe dns add encryption server={ip} dohtemplate={template} autoupgrade=yes udpfallback=no *> $null"
+        )
+        lines.append("  if ($LASTEXITCODE -ne 0) { $netshOk = $false }")
+    lines.append("  if (-not $netshOk) { $ckStatus = 'OK:WIN10_PUBLIC_DNS_ONLY' }")
+    lines.append("}")
     lines.append("Clear-DnsClientCache")
     return "\n".join(lines)
 
@@ -672,9 +712,10 @@ def run_elevated_powershell(script: str, timeout: int = 45) -> tuple[bool, str]:
             out_path = f.name + ".result.txt"
             wrapped = (
                 "$ErrorActionPreference = 'Stop'\n"
+                "$ckStatus = 'OK'\n"
                 "try {\n"
                 f"{script}\n"
-                f"  Set-Content -LiteralPath {_ps_quote(out_path)} -Value 'OK' -Encoding UTF8\n"
+                f"  Set-Content -LiteralPath {_ps_quote(out_path)} -Value $ckStatus -Encoding UTF8\n"
                 "} catch {\n"
                 f"  Set-Content -LiteralPath {_ps_quote(out_path)} -Value ('ERR:' + $_.Exception.Message) -Encoding UTF8\n"
                 "  exit 1\n"
@@ -698,8 +739,18 @@ def run_elevated_powershell(script: str, timeout: int = 45) -> tuple[bool, str]:
         )
         if out_path and os.path.exists(out_path):
             content = open(out_path, "r", encoding="utf-8-sig", errors="replace").read().strip()
+            if content == "OK:DOH_ENABLED":
+                return True, "加密 DNS (DoH) 配置已生效并刷新系统缓存"
             if content == "OK":
                 return True, "DNS 配置已生效并刷新系统缓存"
+            if content == "OK:WIN10_PUBLIC_DNS_ONLY":
+                return (
+                    True,
+                    "已将网卡 DNS 切换为公共 DNS（已避开学校内网 DNS）并刷新缓存。\n\n"
+                    "检测到当前系统为 Windows 10，系统本身不支持全局原生 DoH。"
+                    "建议同时在 Edge / Chrome 浏览器「设置 → 安全性 → 使用安全 DNS」中开启 DoH，"
+                    "即可实现浏览域名全程加密。",
+                )
             if content.startswith("ERR:"):
                 return False, content[4:].strip()
         if proc.returncode == 0:

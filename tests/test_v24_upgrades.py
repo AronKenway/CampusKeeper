@@ -277,9 +277,23 @@ class PrivacyGuardTests(unittest.TestCase):
         self.assertIn("223.5.5.5", script)
         self.assertIn("https://dns.alidns.com/dns-query", script)
         self.assertIn("-AllowFallbackToUdp $false", script)
+        # Must gracefully guard Add-DnsClientDohServerAddress and fall back on Windows 10
+        self.assertIn("Get-Command Add-DnsClientDohServerAddress", script)
+        self.assertIn("netsh.exe dns add encryption", script)
+        self.assertIn("OK:WIN10_PUBLIC_DNS_ONLY", script)
 
         reset_script = privacy_guard.build_reset_dhcp_dns_script(11)
         self.assertIn("-ResetServerAddresses", reset_script)
+
+    def test_windows_10_dns_audit_reports_browser_doh_guidance(self):
+        adapter_pub = {"guid": "11111111-1111-1111-1111-111111111111", "dns_servers": ["223.5.5.5", "223.6.6.6"]}
+        with mock.patch.object(privacy_guard, "windows_supports_native_doh", return_value=False), \
+             mock.patch.object(privacy_guard, "read_interface_doh_settings", return_value={}), \
+             mock.patch.object(privacy_guard, "read_global_doh_templates", return_value={}):
+            report = privacy_guard.inspect_adapter_dns_privacy(adapter_pub)
+        self.assertEqual(report["status"], "partial")
+        self.assertIn("Windows 10", report["summary"])
+        self.assertIn("Edge/Chrome", report["recommendation"])
 
     def test_fake_ip_detection(self):
         self.assertTrue(privacy_guard.is_fake_ip("198.18.0.62"))

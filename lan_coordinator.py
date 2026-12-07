@@ -247,7 +247,7 @@ def elect_leader(
 class LanCoordinator:
     """Background UDP broadcast heartbeat & peer table manager."""
 
-    def __init__(self, port: int = LAN_COOP_PORT, app_version: str = "2.6.0"):
+    def __init__(self, port: int = LAN_COOP_PORT, app_version: str = "2.6.1"):
         self.port = int(port)
         self.app_version = app_version
         self.node_id = secrets.token_hex(6)
