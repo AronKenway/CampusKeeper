@@ -33,6 +33,7 @@ LOCAL_DOH_LISTEN_PORT = 53
 MIN_CACHE_TTL = 30
 MAX_CACHE_TTL = 600
 MAX_CACHE_ENTRIES = 2048
+IP_UNICAST_IF = 31  # Windows IPPROTO_IP option to pin outbound socket to a physical adapter
 
 
 # Verified HTTP/1.1 RFC 8484 upstream servers (direct bootstrap IP + TLS hostname + path)
@@ -44,6 +45,7 @@ LOCAL_DOH_UPSTREAMS: dict[str, dict[str, Any]] = {
             ("223.6.6.6", "dns.alidns.com", "/dns-query"),
         ],
         "fallback_ip": "223.5.5.5",
+        "dynamic_bootstrap": False,
     },
     "dnspod": {
         "name": "腾讯 DNSPod (DoH)",
@@ -52,6 +54,17 @@ LOCAL_DOH_UPSTREAMS: dict[str, dict[str, Any]] = {
             ("120.53.53.53", "doh.pub", "/dns-query"),
         ],
         "fallback_ip": "119.29.29.29",
+        "dynamic_bootstrap": False,
+    },
+    "doh360": {
+        "name": "360 安全 DNS (DoH)",
+        "endpoints": [
+            ("221.181.72.233", "doh.360.cn", "/dns-query"),
+            ("39.156.84.71", "doh.360.cn", "/dns-query"),
+            ("111.7.73.60", "doh.360.cn", "/dns-query"),
+        ],
+        "fallback_ip": "101.226.4.6",
+        "dynamic_bootstrap": True,
     },
     "cloudflare": {
         "name": "Cloudflare (DoH)",
@@ -60,8 +73,48 @@ LOCAL_DOH_UPSTREAMS: dict[str, dict[str, Any]] = {
             ("1.0.0.1", "cloudflare-dns.com", "/dns-query"),
         ],
         "fallback_ip": "1.1.1.1",
+        "dynamic_bootstrap": False,
     },
 }
+
+DEFAULT_PROBE_ORDER = ("alidns", "dnspod", "doh360", "cloudflare")
+
+
+def _is_usable_public_ipv4(ip: str) -> bool:
+    """Return True if ip is a non-private, non-loopback, non-Fake-IP (198.18.0.0/15) IPv4."""
+    try:
+        packed = socket.inet_aton(ip)
+    except OSError:
+        return False
+    a, b = packed[0], packed[1]
+    if a in (0, 10, 127):
+        return False
+    if a == 100 and 64 <= b <= 127:
+        return False
+    if a == 169 and b == 254:
+        return False
+    if a == 172 and 16 <= b <= 31:
+        return False
+    if a == 192 and b == 168:
+        return False
+    if a == 198 and b in (18, 19):  # TUN/VPN Fake-IP range
+        return False
+    if a >= 224:
+        return False
+    return True
+
+
+def resolve_bootstrap_ips(hostname: str) -> list[str]:
+    """Best-effort resolve live public IPv4s for CDN-backed DoH hosts (filtering out Fake-IPs)."""
+    ips: list[str] = []
+    try:
+        for info in socket.getaddrinfo(hostname, 443, socket.AF_INET, socket.SOCK_STREAM):
+            ip = info[4][0]
+            if _is_usable_public_ipv4(ip) and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips
 
 
 def _make_ssl_context() -> ssl.SSLContext:
@@ -169,30 +222,88 @@ def build_test_query(domain: str = "www.msftconnecttest.com") -> bytes:
 
 
 class _DirectIPHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection that dials a bootstrap IP directly while verifying the real TLS hostname."""
+    """HTTPSConnection that dials a bootstrap IP directly while verifying the real TLS hostname.
 
-    def __init__(self, bootstrap_ip: str, tls_hostname: str, *, timeout: float = 4.0, context: ssl.SSLContext):
+    When a physical egress adapter (source_ip + interface_index) is supplied on Windows,
+    it attempts direct physical-adapter binding (IP_UNICAST_IF) first so domestic DoH
+    endpoints bypass VPN TUN interference, falling back cleanly to the default OS route.
+    """
+
+    def __init__(
+        self,
+        bootstrap_ip: str,
+        tls_hostname: str,
+        *,
+        timeout: float = 4.0,
+        context: ssl.SSLContext,
+        source_ip: str = "",
+        interface_index: int = 0,
+    ):
         super().__init__(tls_hostname, 443, timeout=timeout, context=context)
         self._bootstrap_ip = bootstrap_ip
         self._tls_hostname = tls_hostname
+        self._source_ip = source_ip
+        self._interface_index = int(interface_index or 0)
+
+    def _dial_raw_socket(self, *, bind_physical: bool, dial_timeout: float) -> socket.socket:
+        if bind_physical and self._source_ip and self._interface_index > 0 and os.name == "nt":
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                raw.settimeout(dial_timeout)
+                raw.bind((self._source_ip, 0))
+                raw.setsockopt(socket.IPPROTO_IP, IP_UNICAST_IF, socket.htonl(self._interface_index))
+                raw.connect((self._bootstrap_ip, 443))
+                return raw
+            except Exception:
+                raw.close()
+                raise
+        return socket.create_connection((self._bootstrap_ip, 443), dial_timeout)
 
     def connect(self):
-        raw = socket.create_connection((self._bootstrap_ip, 443), self.timeout)
-        try:
-            self.sock = self._context.wrap_socket(raw, server_hostname=self._tls_hostname)
-        except Exception:
-            raw.close()
-            raise
+        attempts: list[tuple[bool, float]] = []
+        if self._source_ip and self._interface_index > 0 and os.name == "nt":
+            attempts.append((True, min(float(self.timeout), 2.5)))
+        attempts.append((False, float(self.timeout)))
+
+        last_exc: Exception | None = None
+        for bind_physical, dial_timeout in attempts:
+            raw = None
+            try:
+                raw = self._dial_raw_socket(bind_physical=bind_physical, dial_timeout=dial_timeout)
+                raw.settimeout(float(self.timeout))
+                self.sock = self._context.wrap_socket(raw, server_hostname=self._tls_hostname)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if raw is not None:
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+        if last_exc is not None:
+            raise last_exc
+        raise OSError("Failed to connect to DoH upstream")
 
 
 class _DohUpstreamPool:
     """Thread-safe persistent HTTPS Keep-Alive client for a single DoH endpoint."""
 
-    def __init__(self, bootstrap_ip: str, hostname: str, path: str, ssl_ctx: ssl.SSLContext):
+    def __init__(
+        self,
+        bootstrap_ip: str,
+        hostname: str,
+        path: str,
+        ssl_ctx: ssl.SSLContext,
+        *,
+        source_ip: str = "",
+        interface_index: int = 0,
+    ):
         self.bootstrap_ip = bootstrap_ip
         self.hostname = hostname
         self.path = path
         self.ssl_ctx = ssl_ctx
+        self.source_ip = source_ip
+        self.interface_index = int(interface_index or 0)
         self._lock = threading.Lock()
         self._idle: list[_DirectIPHTTPSConnection] = []
 
@@ -235,7 +346,12 @@ class _DohUpstreamPool:
                 conn.timeout = timeout
                 return conn
         return _DirectIPHTTPSConnection(
-            self.bootstrap_ip, self.hostname, timeout=timeout, context=self.ssl_ctx
+            self.bootstrap_ip,
+            self.hostname,
+            timeout=timeout,
+            context=self.ssl_ctx,
+            source_ip=self.source_ip,
+            interface_index=self.interface_index,
         )
 
     def _release(self, conn: _DirectIPHTTPSConnection) -> None:
@@ -278,6 +394,8 @@ class LocalDohProxy:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._ssl_ctx = _make_ssl_context()
+        self._egress_source_ip = ""
+        self._egress_interface_index = 0
         self._pools: list[_DohUpstreamPool] = []
         self._rebuild_pools(preset_key)
 
@@ -294,24 +412,58 @@ class LocalDohProxy:
         self._cache_hits = 0
         self._upstream_errors = 0
 
-    def _rebuild_pools(self, preset_key: str) -> None:
+    def _build_endpoints(self, preset_key: str, *, allow_dynamic_dns: bool = False) -> list[tuple[str, str, str]]:
         preset = LOCAL_DOH_UPSTREAMS.get(preset_key) or LOCAL_DOH_UPSTREAMS["alidns"]
+        endpoints = list(preset["endpoints"])
+        if allow_dynamic_dns and (not self._running) and preset.get("dynamic_bootstrap") and endpoints:
+            host = endpoints[0][1]
+            path = endpoints[0][2]
+            existing_ips = {ip for ip, _, _ in endpoints}
+            fresh = [
+                (ip, host, path)
+                for ip in resolve_bootstrap_ips(host)
+                if ip not in existing_ips
+            ]
+            if fresh:
+                endpoints = fresh[:2] + endpoints
+        return endpoints
+
+    def _rebuild_pools(self, preset_key: str, *, allow_dynamic_dns: bool = False) -> None:
+        endpoints = self._build_endpoints(preset_key, allow_dynamic_dns=allow_dynamic_dns)
         old_pools = self._pools
         self._pools = [
-            _DohUpstreamPool(ip, host, path, self._ssl_ctx)
-            for ip, host, path in preset["endpoints"]
+            _DohUpstreamPool(
+                ip,
+                host,
+                path,
+                self._ssl_ctx,
+                source_ip=self._egress_source_ip,
+                interface_index=self._egress_interface_index,
+            )
+            for ip, host, path in endpoints
         ]
         self.preset_key = preset_key if preset_key in LOCAL_DOH_UPSTREAMS else "alidns"
         for pool in old_pools:
             pool.close_all()
 
-    def set_preset(self, preset_key: str) -> None:
+    def set_egress_interface(self, source_ip: str = "", interface_index: int = 0) -> None:
+        """Bind upstream DoH dials to the physical maintenance adapter (with default-route fallback)."""
+        clean_ip = (source_ip or "").strip()
+        clean_idx = int(interface_index or 0)
+        with self._lock:
+            if clean_ip == self._egress_source_ip and clean_idx == self._egress_interface_index:
+                return
+            self._egress_source_ip = clean_ip
+            self._egress_interface_index = clean_idx
+            self._rebuild_pools(self.preset_key, allow_dynamic_dns=False)
+
+    def set_preset(self, preset_key: str, *, refresh_bootstrap: bool = False) -> None:
         with self._lock:
             if preset_key not in LOCAL_DOH_UPSTREAMS:
                 preset_key = "alidns"
-            if preset_key == self.preset_key:
+            if preset_key == self.preset_key and not refresh_bootstrap:
                 return
-            self._rebuild_pools(preset_key)
+            self._rebuild_pools(preset_key, allow_dynamic_dns=refresh_bootstrap)
             self._cache.clear()
 
     @property
@@ -446,8 +598,36 @@ class LocalDohProxy:
         try:
             resp = self.resolve_wire(build_test_query(domain))
             return len(resp) >= 12 and (resp[3] & 0x0F) == 0
-        except Exception:
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
             return False
+
+    def probe_and_select_preset(
+        self,
+        preferred_key: str,
+        *,
+        domain: str = "www.msftconnecttest.com",
+        candidates: tuple[str, ...] = DEFAULT_PROBE_ORDER,
+    ) -> tuple[bool, str, dict[str, str]]:
+        """Test preferred DoH preset first; if blocked by campus firewall, auto-fallback to a working preset."""
+        if preferred_key not in LOCAL_DOH_UPSTREAMS:
+            preferred_key = "alidns"
+        order = [preferred_key] + [k for k in candidates if k in LOCAL_DOH_UPSTREAMS and k != preferred_key]
+        errors: dict[str, str] = {}
+
+        for key in order:
+            self.set_preset(key, refresh_bootstrap=True)
+            with self._lock:
+                self._last_error = ""
+            if self.self_test(domain):
+                return True, key, errors
+            err = self.stats().get("last_error") or "请求超时或无响应"
+            errors[key] = err
+            logger.info("DoH 节点自检未通过：%s (%s) -> %s", key, LOCAL_DOH_UPSTREAMS[key]["name"], err)
+
+        self.set_preset(preferred_key, refresh_bootstrap=False)
+        return False, preferred_key, errors
 
     def _udp_loop(self) -> None:
         while not self._stop_event.is_set():

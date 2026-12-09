@@ -69,6 +69,16 @@ DOH_PRESETS = {
         "fallback_ip": "119.29.29.29",
         "note": "国内解析快，官方 DoH 加密节点",
     },
+    "doh360": {
+        "name": "360 安全 DNS (DoH)",
+        "servers": [
+            ("221.181.72.233", "https://doh.360.cn/dns-query"),
+            ("39.156.84.71", "https://doh.360.cn/dns-query"),
+        ],
+        "fallback_ip": "101.226.4.6",
+        "requires_local_engine": True,
+        "note": "校园网屏蔽阿里/腾讯 DoH IP 时首选（CDN 节点，抗封锁）",
+    },
     "cloudflare": {
         "name": "Cloudflare (DoH)",
         "servers": [
@@ -76,13 +86,13 @@ DOH_PRESETS = {
             ("1.0.0.1", "https://cloudflare-dns.com/dns-query"),
         ],
         "fallback_ip": "1.1.1.1",
-        "note": "国际隐私 DNS（部分校园网出口可能较慢）",
+        "note": "国际隐私 DNS（部分校园网直连可能超时）",
     },
 }
 
 KNOWN_PUBLIC_DOH_IPS = {
     ip for preset in DOH_PRESETS.values() for ip, _ in preset["servers"]
-} | {"8.8.8.8", "8.8.4.4", "119.29.29.29", "180.76.76.76"}
+} | {"8.8.8.8", "8.8.4.4", "119.29.29.29", "180.76.76.76", "101.226.4.6", "123.125.81.6"}
 
 LOCAL_DOH_LOOPBACK_IP = "127.0.0.53"
 

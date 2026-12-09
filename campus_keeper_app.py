@@ -57,7 +57,7 @@ from wifi_manager import NativeWifi, WifiError
 from wifi_page import WifiPage
 
 
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.7.2"
 ACTION_LABELS = {
     "rotate": "立即轮替", "reauth": "重新认证", "check": "立即检查",
     "diagnostics": "隐私与诊断", "update_driver": "检查并更新驱动",
@@ -626,6 +626,8 @@ class MaintenanceWorker(QThread):
             self.doh_finished.emit(False, "未检测到可用维护网卡，无法修改 DNS 配置")
             return
         if_idx = int(interface["interface_index"])
+        source_ip = str(interface.get("ipv4") or "")
+        self.local_doh.set_egress_interface(source_ip, if_idx)
 
         if not payload:
             ok, msg = privacy_guard.reset_adapter_dns_to_dhcp(if_idx)
@@ -645,36 +647,82 @@ class MaintenanceWorker(QThread):
             use_local = bool(payload.get("local_engine")) or (not privacy_guard.windows_supports_native_doh())
             strict = bool(payload.get("strict"))
 
+        if preset_key not in privacy_guard.DOH_PRESETS:
+            preset_key = "alidns"
+        preset_meta = privacy_guard.DOH_PRESETS[preset_key]
+        if preset_meta.get("requires_local_engine"):
+            use_local = True
+
+        def _format_probe_failure(errors: dict[str, str]) -> str:
+            lines = ["内置 DoH 连通性自检未通过：当前网络下所有内置 DoH 节点均无法直连 443 端口。"]
+            for key, err in errors.items():
+                name = privacy_guard.DOH_PRESETS.get(key, {}).get("name", key)
+                lines.append(f"• {name}：{err}")
+            lines.append("请先确保外网畅通，并检查防火墙或虚拟网卡代理是否拦截了 443 端口。")
+            return "\n".join(lines)
+
+        active_preset = preset_key
+        auto_switched_note = ""
+
+        if not use_local:
+            # Even on Windows 11, verify the chosen DoH IP is not blocked by campus firewall
+            # before locking AllowFallbackToUdp=$false (which would break DNS if blocked!).
+            probe = doh_proxy.LocalDohProxy(preset_key)
+            probe.set_egress_interface(source_ip, if_idx)
+            ok_probe, active_preset, probe_errors = probe.probe_and_select_preset(preset_key)
+            if not ok_probe:
+                detail = _format_probe_failure(probe_errors)
+                core.logger.warning("DoH 自检失败（Win11 原生路径）：%s", probe_errors)
+                self.doh_finished.emit(False, detail)
+                self._collect_diagnostics(update_driver=False)
+                return
+            if active_preset != preset_key:
+                orig_name = privacy_guard.DOH_PRESETS[preset_key]["name"]
+                new_name = privacy_guard.DOH_PRESETS[active_preset]["name"]
+                auto_switched_note = f"检测到当前校园网拦截了「{orig_name}」，已自动切换为畅通节点「{new_name}」！\n\n"
+            if privacy_guard.DOH_PRESETS[active_preset].get("requires_local_engine"):
+                use_local = True
+                preset_key = active_preset
+
         if use_local:
-            self.local_doh.set_preset(preset_key)
+            self.local_doh.set_preset(preset_key, refresh_bootstrap=True)
             started, start_msg = self.local_doh.start()
             if not started:
                 self.doh_finished.emit(False, start_msg)
                 self._collect_diagnostics(update_driver=False)
                 return
-            if not self.local_doh.self_test():
+            ok_probe, active_preset, probe_errors = self.local_doh.probe_and_select_preset(preset_key)
+            if not ok_probe:
                 self.local_doh.stop()
-                self.doh_finished.emit(False, "内置 DoH 引擎连通性自检未通过（请先确保外网畅通后再启用）")
+                detail = _format_probe_failure(probe_errors)
+                core.logger.warning("内置 DoH 引擎自检失败：%s", probe_errors)
+                self.doh_finished.emit(False, detail)
                 self._collect_diagnostics(update_driver=False)
                 return
-            ok, msg = privacy_guard.apply_local_doh_adapter_dns(if_idx, preset_key, strict=strict)
+            if active_preset != preset_key and not auto_switched_note:
+                orig_name = privacy_guard.DOH_PRESETS[preset_key]["name"]
+                new_name = privacy_guard.DOH_PRESETS[active_preset]["name"]
+                auto_switched_note = f"检测到当前校园网拦截了「{orig_name}」，已自动穿透切换为畅通节点「{new_name}」！\n\n"
+            ok, msg = privacy_guard.apply_local_doh_adapter_dns(if_idx, active_preset, strict=strict)
             if ok:
                 self.settings_store.update(
                     lambda s: s.update(
                         {
                             "local_doh_enabled": True,
-                            "local_doh_preset": preset_key,
+                            "local_doh_preset": active_preset,
                             "local_doh_strict": strict,
                         }
                     )
                 )
+                msg = auto_switched_note + msg
             else:
                 self.local_doh.stop()
         else:
-            ok, msg = privacy_guard.apply_doh_preset(if_idx, preset_key)
+            ok, msg = privacy_guard.apply_doh_preset(if_idx, active_preset)
             if ok:
                 self.local_doh.stop()
                 self.settings_store.update(lambda s: s.update({"local_doh_enabled": False}))
+                msg = auto_switched_note + msg
 
         self.doh_finished.emit(ok, msg)
         self._collect_diagnostics(update_driver=False)
@@ -754,6 +802,7 @@ class MaintenanceWorker(QThread):
             return
 
         source_ip = interface["ipv4"]
+        self.local_doh.set_egress_interface(source_ip, int(interface.get("interface_index") or 0))
         network_label = "WiFi" if interface["kind"] == "wifi" else "有线"
         adapter_label = f"{interface['alias']} ({network_label})"
         if targeted_wifi:
@@ -2146,14 +2195,14 @@ class MainWindow(QMainWindow):
             intro_text = (
                 "将当前维护网卡切换为全系统 DNS-over-HTTPS (DoH) 加密，防止校园网 DNS 服务器明文记录你访问的网站。\n"
                 "• 认证门户 10.4.66.2 为直连 IP，不受 DNS 切换影响。\n"
-                "• Windows 11 默认使用系统原生 DoH；也可勾选使用客户端内置 DoH 加密引擎（127.0.0.53）。"
+                "• 若当前校园网屏蔽了阿里/腾讯 DoH IP，将自动探测并无缝切换至 360 安全 DNS (doh.360.cn) 等畅通节点。"
             )
         else:
             intro_text = (
                 "检测到当前系统为 Windows 10：CampusKeeper 将自动启动内置「全系统 DoH 加密引擎（127.0.0.53）」，"
                 "让 Windows 10 也能和 Windows 11 一样实现浏览器、微信及所有软件的域名全程 HTTPS 加密！\n"
-                "• 内置高速缓存 + 公共备用 DNS 兜底：客户端退出也不会断网。\n"
-                "• 需要一次 Windows 管理员 UAC 授权修改网卡 DNS；随时可点「恢复自动 DNS」一键回滚。"
+                "• 自动穿透检测：若校园网屏蔽了阿里/腾讯 DoH IP，将自动切换到 360 安全 DNS (doh.360.cn) 等畅通节点。\n"
+                "• 内置高速缓存 + 公共备用 DNS 兜底：客户端退出也不会断网；随时可点「恢复自动 DNS」一键回滚。"
             )
 
         intro = QLabel(intro_text)
@@ -2170,16 +2219,27 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(idx)
         layout.addWidget(combo)
 
-        use_local_check = QCheckBox("使用客户端内置 DoH 加密引擎（127.0.0.53，Windows 10 全系统加密专用）")
+        use_local_check = QCheckBox("使用客户端内置 DoH 加密引擎（127.0.0.53，Windows 10 及 CDN 节点专用）")
         use_local_check.setChecked((not win11_native) or bool(self.settings.get("local_doh_enabled", False)))
-        if not win11_native:
-            use_local_check.setEnabled(False)
-        layout.addWidget(use_local_check)
 
         strict_check = QCheckBox("严格模式（不写公共备用 DNS；关闭客户端前需手动恢复自动 DNS）")
         strict_check.setChecked(bool(self.settings.get("local_doh_strict", False)))
-        strict_check.setEnabled(use_local_check.isChecked())
-        use_local_check.toggled.connect(strict_check.setEnabled)
+
+        def _sync_local_engine_ui():
+            key = combo.currentData()
+            requires_local = bool(privacy_guard.DOH_PRESETS.get(key, {}).get("requires_local_engine"))
+            if (not win11_native) or requires_local:
+                use_local_check.setChecked(True)
+                use_local_check.setEnabled(False)
+            else:
+                use_local_check.setEnabled(True)
+            strict_check.setEnabled(use_local_check.isChecked())
+
+        combo.currentIndexChanged.connect(_sync_local_engine_ui)
+        use_local_check.toggled.connect(lambda checked: strict_check.setEnabled(bool(checked)))
+        _sync_local_engine_ui()
+
+        layout.addWidget(use_local_check)
         layout.addWidget(strict_check)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)

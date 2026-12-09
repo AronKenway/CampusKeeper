@@ -92,6 +92,82 @@ class DohProxyTests(unittest.TestCase):
         strict_script = privacy_guard.build_apply_local_doh_script(11, "alidns", strict=True)
         self.assertIn("@('127.0.0.53')", strict_script)
 
+    def test_public_ipv4_filter_rejects_fake_ip_and_private_ranges(self):
+        self.assertTrue(doh_proxy._is_usable_public_ipv4("221.181.72.233"))
+        self.assertTrue(doh_proxy._is_usable_public_ipv4("39.156.84.71"))
+        self.assertFalse(doh_proxy._is_usable_public_ipv4("198.18.0.9"))
+        self.assertFalse(doh_proxy._is_usable_public_ipv4("198.19.255.1"))
+        self.assertFalse(doh_proxy._is_usable_public_ipv4("10.240.90.1"))
+        self.assertFalse(doh_proxy._is_usable_public_ipv4("192.168.1.1"))
+        self.assertFalse(doh_proxy._is_usable_public_ipv4("127.0.0.53"))
+
+    def test_probe_auto_falls_back_to_doh360_when_alidns_and_dnspod_are_blocked(self):
+        proxy = doh_proxy.LocalDohProxy("alidns")
+
+        def fake_self_test(domain="www.msftconnecttest.com"):
+            if proxy.preset_key == "doh360":
+                return True
+            proxy._last_error = f"{proxy.preset_key} timed out"
+            return False
+
+        with (
+            mock.patch.object(doh_proxy, "resolve_bootstrap_ips", return_value=["221.181.72.233"]),
+            mock.patch.object(proxy, "self_test", side_effect=fake_self_test),
+        ):
+            ok, chosen, errors = proxy.probe_and_select_preset("alidns")
+
+        self.assertTrue(ok)
+        self.assertEqual(chosen, "doh360")
+        self.assertEqual(proxy.preset_key, "doh360")
+        self.assertIn("alidns", errors)
+        self.assertIn("dnspod", errors)
+        self.assertNotIn("doh360", errors)
+
+    def test_probe_returns_detailed_errors_when_all_presets_fail(self):
+        proxy = doh_proxy.LocalDohProxy("alidns")
+
+        def fail_all(domain="www.msftconnecttest.com"):
+            proxy._last_error = f"{proxy.preset_key} refused"
+            return False
+
+        with (
+            mock.patch.object(doh_proxy, "resolve_bootstrap_ips", return_value=[]),
+            mock.patch.object(proxy, "self_test", side_effect=fail_all),
+        ):
+            ok, chosen, errors = proxy.probe_and_select_preset("alidns")
+
+        self.assertFalse(ok)
+        self.assertEqual(chosen, "alidns")
+        self.assertEqual(set(errors.keys()), set(doh_proxy.DEFAULT_PROBE_ORDER))
+
+    def test_direct_ip_connection_falls_back_from_physical_bind_to_default_route(self):
+        ctx = mock.Mock()
+        wrapped = mock.Mock()
+        ctx.wrap_socket.return_value = wrapped
+        conn = doh_proxy._DirectIPHTTPSConnection(
+            "221.181.72.233",
+            "doh.360.cn",
+            timeout=4.0,
+            context=ctx,
+            source_ip="10.240.90.142",
+            interface_index=11,
+        )
+        fallback_sock = mock.Mock()
+        calls = []
+
+        def fake_dial(*, bind_physical: bool, dial_timeout: float):
+            calls.append(bind_physical)
+            if bind_physical:
+                raise OSError("physical bind failed")
+            return fallback_sock
+
+        with mock.patch.object(conn, "_dial_raw_socket", side_effect=fake_dial):
+            conn.connect()
+
+        self.assertEqual(calls, [True, False])
+        self.assertIs(conn.sock, wrapped)
+        ctx.wrap_socket.assert_called_once_with(fallback_sock, server_hostname="doh.360.cn")
+
 
 if __name__ == "__main__":
     unittest.main()
