@@ -57,15 +57,17 @@ DOH_PRESETS = {
             ("223.5.5.5", "https://dns.alidns.com/dns-query"),
             ("223.6.6.6", "https://dns.alidns.com/dns-query"),
         ],
-        "note": "国内延迟低、稳定，加密所有 DNS 域名查询",
+        "fallback_ip": "223.5.5.5",
+        "note": "国内延迟低、稳定，加密所有 DNS 域名查询（推荐）",
     },
     "dnspod": {
         "name": "腾讯 DNSPod (DoH)",
         "servers": [
-            ("119.29.29.29", "https://doh.pub/dns-query"),
-            ("119.28.28.28", "https://doh.pub/dns-query"),
+            ("1.12.12.12", "https://doh.pub/dns-query"),
+            ("120.53.53.53", "https://doh.pub/dns-query"),
         ],
-        "note": "国内解析快，加密 DNS 查询",
+        "fallback_ip": "119.29.29.29",
+        "note": "国内解析快，官方 DoH 加密节点",
     },
     "cloudflare": {
         "name": "Cloudflare (DoH)",
@@ -73,21 +75,16 @@ DOH_PRESETS = {
             ("1.1.1.1", "https://cloudflare-dns.com/dns-query"),
             ("1.0.0.1", "https://cloudflare-dns.com/dns-query"),
         ],
+        "fallback_ip": "1.1.1.1",
         "note": "国际隐私 DNS（部分校园网出口可能较慢）",
-    },
-    "quad9": {
-        "name": "Quad9 (DoH)",
-        "servers": [
-            ("9.9.9.9", "https://dns.quad9.net/dns-query"),
-            ("149.112.112.112", "https://dns.quad9.net/dns-query"),
-        ],
-        "note": "非营利隐私保护 + 恶意域名拦截",
     },
 }
 
 KNOWN_PUBLIC_DOH_IPS = {
     ip for preset in DOH_PRESETS.values() for ip, _ in preset["servers"]
-} | {"8.8.8.8", "8.8.4.4", "180.76.76.76"}
+} | {"8.8.8.8", "8.8.4.4", "119.29.29.29", "180.76.76.76"}
+
+LOCAL_DOH_LOOPBACK_IP = "127.0.0.53"
 
 
 class SOCKADDR_IN(ctypes.Structure):
@@ -543,7 +540,11 @@ def read_global_doh_templates() -> dict[str, dict[str, Any]]:
     return entries
 
 
-def inspect_adapter_dns_privacy(adapter: dict[str, Any] | None) -> dict[str, Any]:
+def inspect_adapter_dns_privacy(
+    adapter: dict[str, Any] | None,
+    *,
+    local_doh_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Evaluate DNS encryption status on the maintained network adapter."""
     if not adapter:
         return {
@@ -556,6 +557,28 @@ def inspect_adapter_dns_privacy(adapter: dict[str, Any] | None) -> dict[str, Any
         }
 
     dns_servers = list(adapter.get("dns_servers") or adapter.get("DnsServers") or [])
+    if dns_servers and dns_servers[0] == LOCAL_DOH_LOOPBACK_IP:
+        if local_doh_stats and local_doh_stats.get("running"):
+            preset_name = local_doh_stats.get("preset_name") or "DoH"
+            q_total = int(local_doh_stats.get("queries_total") or 0)
+            hits = int(local_doh_stats.get("cache_hits") or 0)
+            return {
+                "status": "protected",
+                "summary": f"已开启内置 DoH 加密引擎（{LOCAL_DOH_LOOPBACK_IP} → {preset_name}，已加密 {q_total} 次 / 缓存命中 {hits} 次）",
+                "dns_servers": dns_servers,
+                "doh_enabled": True,
+                "campus_cleartext_dns": False,
+                "recommendation": "全系统 DNS 查询正通过内置 DoH 引擎走 HTTPS (443) 加密转发，Windows 10/11 均已达到完整加密保护",
+            }
+        return {
+            "status": "warning",
+            "summary": f"网卡已指向内置 DoH（{LOCAL_DOH_LOOPBACK_IP}），但本地加密引擎未运行",
+            "dns_servers": dns_servers,
+            "doh_enabled": False,
+            "campus_cleartext_dns": False,
+            "recommendation": "请重新点击「配置加密 DNS (DoH)」启动内置引擎，或点「恢复自动 DNS」还原",
+        }
+
     guid = str(adapter.get("guid") or adapter.get("InterfaceGuid") or "")
     doh_map = read_interface_doh_settings(guid)
     known_templates = read_global_doh_templates()
@@ -599,11 +622,11 @@ def inspect_adapter_dns_privacy(adapter: dict[str, Any] | None) -> dict[str, Any
         if not windows_supports_native_doh():
             return {
                 "status": "risk",
-                "summary": f"明文内网 DNS（{', '.join(cleartext_private)}）— Windows 10 不支持系统原生 DoH",
+                "summary": f"明文内网 DNS（{', '.join(cleartext_private)}）— 域名查询对学校可见",
                 "dns_servers": dns_servers,
                 "doh_enabled": False,
                 "campus_cleartext_dns": True,
-                "recommendation": "建议点击「配置加密 DNS (DoH)」先改用公共 DNS 避开学校内网 DNS，并在 Edge/Chrome 浏览器「设置 → 安全性 → 使用安全 DNS」中开启 DoH",
+                "recommendation": "强烈建议点击「配置加密 DNS (DoH)」，客户端将自动在 Windows 10 上启用内置全系统 DoH 加密引擎（127.0.0.53）",
             }
         return {
             "status": "risk",
@@ -617,12 +640,12 @@ def inspect_adapter_dns_privacy(adapter: dict[str, Any] | None) -> dict[str, Any
     if cleartext_public:
         if not windows_supports_native_doh():
             return {
-                "status": "partial",
-                "summary": f"公共 DNS（{', '.join(cleartext_public)}）— Windows 10 需在浏览器开启 DoH",
+                "status": "warning",
+                "summary": f"公共明文 DNS（{', '.join(cleartext_public)}）— 尚未启用内置 DoH 引擎",
                 "dns_servers": dns_servers,
                 "doh_enabled": False,
                 "campus_cleartext_dns": False,
-                "recommendation": "已避开学校内网 DNS；因 Windows 10 无系统级原生 DoH，请在 Edge/Chrome「设置 → 安全性 → 使用安全 DNS」中开启 DoH",
+                "recommendation": "点击「配置加密 DNS (DoH)」即可一键启用 Windows 10 内置全系统 DoH 加密引擎（127.0.0.53）",
             }
         can_upgrade = [ip for ip in cleartext_public if ip in known_templates or ip in KNOWN_PUBLIC_DOH_IPS]
         return {
@@ -686,6 +709,23 @@ def build_apply_doh_script(interface_index: int, preset_key: str) -> str:
     return "\n".join(lines)
 
 
+def build_apply_local_doh_script(interface_index: int, preset_key: str, *, strict: bool = False) -> str:
+    """Point an adapter's IPv4 DNS to CampusKeeper's built-in loopback DoH engine (127.0.0.53)."""
+    if preset_key not in DOH_PRESETS:
+        raise ValueError(f"未知 DoH 预设：{preset_key}")
+    fallback_ip = DOH_PRESETS[preset_key]["fallback_ip"]
+    dns_list = [LOCAL_DOH_LOOPBACK_IP] if strict else [LOCAL_DOH_LOOPBACK_IP, fallback_ip]
+    ip_array = ", ".join(_ps_quote(ip) for ip in dns_list)
+    return "\n".join(
+        [
+            "$ErrorActionPreference = 'Stop'",
+            f"Set-DnsClientServerAddress -InterfaceIndex {int(interface_index)} -ServerAddresses @({ip_array})",
+            "$ckStatus = 'OK:LOCAL_DOH_ENABLED'",
+            "Clear-DnsClientCache",
+        ]
+    )
+
+
 def build_reset_dhcp_dns_script(interface_index: int) -> str:
     """Build an elevated PowerShell script to restore DHCP automatic DNS."""
     return "\n".join(
@@ -739,6 +779,12 @@ def run_elevated_powershell(script: str, timeout: int = 45) -> tuple[bool, str]:
         )
         if out_path and os.path.exists(out_path):
             content = open(out_path, "r", encoding="utf-8-sig", errors="replace").read().strip()
+            if content == "OK:LOCAL_DOH_ENABLED":
+                return (
+                    True,
+                    "内置全系统 DoH 加密引擎（127.0.0.53）已启动并生效！\n"
+                    "全系统应用（浏览器、微信、各类软件）的域名查询现在均走 HTTPS 加密转发。",
+                )
             if content == "OK:DOH_ENABLED":
                 return True, "加密 DNS (DoH) 配置已生效并刷新系统缓存"
             if content == "OK":
@@ -777,6 +823,11 @@ def apply_doh_preset(interface_index: int, preset_key: str) -> tuple[bool, str]:
     return run_elevated_powershell(script)
 
 
+def apply_local_doh_adapter_dns(interface_index: int, preset_key: str, *, strict: bool = False) -> tuple[bool, str]:
+    script = build_apply_local_doh_script(interface_index, preset_key, strict=strict)
+    return run_elevated_powershell(script)
+
+
 def reset_adapter_dns_to_dhcp(interface_index: int) -> tuple[bool, str]:
     script = build_reset_dhcp_dns_script(interface_index)
     return run_elevated_powershell(script)
@@ -787,9 +838,11 @@ def build_privacy_audit(
     settings: dict[str, Any],
     accounts: list[Any],
     all_rows: list[dict[str, Any]] | None = None,
+    *,
+    local_doh_stats: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Generate human-readable privacy diagnostics rows for the GUI."""
-    dns_report = inspect_adapter_dns_privacy(adapter)
+    dns_report = inspect_adapter_dns_privacy(adapter, local_doh_stats=local_doh_stats)
     vpns = detect_active_vpn_adapters(all_rows)
     enabled_count = sum(1 for acc in accounts if getattr(acc, "enabled", False))
     mode = settings.get("rotation_mode", "daily_fixed")

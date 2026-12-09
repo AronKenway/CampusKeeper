@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 import campus_keeper as core
+import doh_proxy
 import lan_coordinator
 import privacy_guard
 import rotation_engine
@@ -56,7 +57,7 @@ from wifi_manager import NativeWifi, WifiError
 from wifi_page import WifiPage
 
 
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.7.0"
 ACTION_LABELS = {
     "rotate": "立即轮替", "reauth": "重新认证", "check": "立即检查",
     "diagnostics": "隐私与诊断", "update_driver": "检查并更新驱动",
@@ -195,12 +196,17 @@ class MaintenanceWorker(QThread):
         self._offline_debounce_seconds = 1.5
         self._rng = secrets.SystemRandom()
         self.lan_coop = lan_coordinator.LanCoordinator(app_version=APP_VERSION)
+        self.local_doh = doh_proxy.LocalDohProxy()
 
-    def request_doh(self, preset_key: str | None):
+    def request_doh(self, preset_key: str | None, *, use_local_engine: bool = False, strict: bool = False):
         with self._action_lock:
             if self._stop_event.is_set():
                 return
-            action = ("apply_doh", preset_key) if preset_key else ("reset_dns", None)
+            action = (
+                ("apply_doh", {"preset": preset_key, "local_engine": bool(use_local_engine), "strict": bool(strict)})
+                if preset_key
+                else ("reset_dns", None)
+            )
             self._actions.append(action)
             self._wake_event.set()
 
@@ -242,9 +248,25 @@ class MaintenanceWorker(QThread):
                     action[1].password = ""
             self._actions.clear()
         self.lan_coop.stop()
+        self.local_doh.stop()
+
+    def _ensure_local_doh_state(self):
+        try:
+            settings = self.settings_store.load()
+            if settings.get("local_doh_enabled", False):
+                self.local_doh.set_preset(settings.get("local_doh_preset", "alidns"))
+                if not self.local_doh.is_running:
+                    ok, msg = self.local_doh.start()
+                    if not ok:
+                        core.logger.warning("启动内置 DoH 加密引擎失败：%s", msg)
+            elif self.local_doh.is_running:
+                self.local_doh.stop()
+        except Exception as exc:
+            core.logger.warning("检查内置 DoH 引擎状态异常：%s", exc)
 
     def run(self):
         self.lan_coop.start()
+        self._ensure_local_doh_state()
         try:
             while True:
                 with self._action_lock:
@@ -291,6 +313,7 @@ class MaintenanceWorker(QThread):
                 self._wake_event.wait(timeout)
         finally:
             self.lan_coop.stop()
+            self.local_doh.stop()
 
     def _wait_interval(self):
         settings = self.settings_store.load()
@@ -592,7 +615,7 @@ class MaintenanceWorker(QThread):
                      adapter=target.get("ssid", "-"), portal="未检测", external="未检测", maintenance="等待连接")
         return False
 
-    def _handle_doh_action(self, preset_key: str | None):
+    def _handle_doh_action(self, payload):
         settings = self.settings_store.load()
         interface = core.get_network_interface_info(
             force=True,
@@ -603,10 +626,56 @@ class MaintenanceWorker(QThread):
             self.doh_finished.emit(False, "未检测到可用维护网卡，无法修改 DNS 配置")
             return
         if_idx = int(interface["interface_index"])
-        if preset_key:
-            ok, msg = privacy_guard.apply_doh_preset(if_idx, preset_key)
-        else:
+
+        if not payload:
             ok, msg = privacy_guard.reset_adapter_dns_to_dhcp(if_idx)
+            if ok:
+                self.local_doh.stop()
+                self.settings_store.update(lambda s: s.update({"local_doh_enabled": False}))
+            self.doh_finished.emit(ok, msg)
+            self._collect_diagnostics(update_driver=False)
+            return
+
+        if isinstance(payload, str):
+            preset_key = payload
+            use_local = not privacy_guard.windows_supports_native_doh()
+            strict = False
+        else:
+            preset_key = payload.get("preset", "alidns")
+            use_local = bool(payload.get("local_engine")) or (not privacy_guard.windows_supports_native_doh())
+            strict = bool(payload.get("strict"))
+
+        if use_local:
+            self.local_doh.set_preset(preset_key)
+            started, start_msg = self.local_doh.start()
+            if not started:
+                self.doh_finished.emit(False, start_msg)
+                self._collect_diagnostics(update_driver=False)
+                return
+            if not self.local_doh.self_test():
+                self.local_doh.stop()
+                self.doh_finished.emit(False, "内置 DoH 引擎连通性自检未通过（请先确保外网畅通后再启用）")
+                self._collect_diagnostics(update_driver=False)
+                return
+            ok, msg = privacy_guard.apply_local_doh_adapter_dns(if_idx, preset_key, strict=strict)
+            if ok:
+                self.settings_store.update(
+                    lambda s: s.update(
+                        {
+                            "local_doh_enabled": True,
+                            "local_doh_preset": preset_key,
+                            "local_doh_strict": strict,
+                        }
+                    )
+                )
+            else:
+                self.local_doh.stop()
+        else:
+            ok, msg = privacy_guard.apply_doh_preset(if_idx, preset_key)
+            if ok:
+                self.local_doh.stop()
+                self.settings_store.update(lambda s: s.update({"local_doh_enabled": False}))
+
         self.doh_finished.emit(ok, msg)
         self._collect_diagnostics(update_driver=False)
 
@@ -962,7 +1031,15 @@ class MaintenanceWorker(QThread):
         if external_ok:
             self._consecutive_online_cycles += 1
             self._health.reset_round_backoff()
-            account_label = self._account_label(state, accounts) if portal.authenticated else "状态未知"
+            if portal.authenticated is True:
+                account_label = self._account_label(state, accounts)
+                portal_label = "已认证"
+            elif portal.authenticated is False:
+                account_label = "外部已联网（未走本门户）"
+                portal_label = "未认证（外网已直通）"
+            else:
+                account_label = "状态未知"
+                portal_label = "状态未知"
             headline = f"{network_label} 网络正常"
             message = portal.message
             if lan_standby:
@@ -978,7 +1055,7 @@ class MaintenanceWorker(QThread):
                 adapter=adapter_label,
                 ipv4=source_ip,
                 external="正常",
-                portal="已认证" if portal.authenticated is True else "状态未知",
+                portal=portal_label,
                 account=account_label,
                 next_rotation=next_rotation_label,
                 lan_role=lan_role_label,
@@ -1072,7 +1149,14 @@ class MaintenanceWorker(QThread):
         except Exception:
             accounts = []
         try:
-            result.update(privacy_guard.build_privacy_audit(interface, settings, accounts))
+            result.update(
+                privacy_guard.build_privacy_audit(
+                    interface,
+                    settings,
+                    accounts,
+                    local_doh_stats=self.local_doh.stats(),
+                )
+            )
         except Exception as exc:
             result["privacy_dns"] = f"隐私检测异常：{exc}"
         try:
@@ -2052,25 +2136,51 @@ class MainWindow(QMainWindow):
     def configure_doh_dialog(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("配置加密 DNS (DoH)")
-        dialog.setMinimumWidth(460)
+        dialog.setMinimumWidth(500)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
 
-        intro = QLabel(
-            "将当前维护网卡切换为 Windows 原生 DNS-over-HTTPS (DoH)，"
-            "加密所有域名查询以防止校园网 DNS 服务器明文记录你访问的网站。\n"
-            "• 认证门户 10.4.66.2 为直连 IP，不受 DNS 切换影响。\n"
-            "• 需要通过 Windows 管理员 UAC 授权；随时可点「恢复自动 DNS」一键回滚。"
-        )
+        win11_native = privacy_guard.windows_supports_native_doh()
+        if win11_native:
+            intro_text = (
+                "将当前维护网卡切换为全系统 DNS-over-HTTPS (DoH) 加密，防止校园网 DNS 服务器明文记录你访问的网站。\n"
+                "• 认证门户 10.4.66.2 为直连 IP，不受 DNS 切换影响。\n"
+                "• Windows 11 默认使用系统原生 DoH；也可勾选使用客户端内置 DoH 加密引擎（127.0.0.53）。"
+            )
+        else:
+            intro_text = (
+                "检测到当前系统为 Windows 10：CampusKeeper 将自动启动内置「全系统 DoH 加密引擎（127.0.0.53）」，"
+                "让 Windows 10 也能和 Windows 11 一样实现浏览器、微信及所有软件的域名全程 HTTPS 加密！\n"
+                "• 内置高速缓存 + 公共备用 DNS 兜底：客户端退出也不会断网。\n"
+                "• 需要一次 Windows 管理员 UAC 授权修改网卡 DNS；随时可点「恢复自动 DNS」一键回滚。"
+            )
+
+        intro = QLabel(intro_text)
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
         combo = QComboBox()
+        current_preset = self.settings.get("local_doh_preset", "alidns")
         for key, preset in privacy_guard.DOH_PRESETS.items():
             ips = ", ".join(ip for ip, _ in preset["servers"])
             combo.addItem(f"{preset['name']} ({ips}) — {preset['note']}", key)
+        idx = combo.findData(current_preset)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
         layout.addWidget(combo)
+
+        use_local_check = QCheckBox("使用客户端内置 DoH 加密引擎（127.0.0.53，Windows 10 全系统加密专用）")
+        use_local_check.setChecked((not win11_native) or bool(self.settings.get("local_doh_enabled", False)))
+        if not win11_native:
+            use_local_check.setEnabled(False)
+        layout.addWidget(use_local_check)
+
+        strict_check = QCheckBox("严格模式（不写公共备用 DNS；关闭客户端前需手动恢复自动 DNS）")
+        strict_check.setChecked(bool(self.settings.get("local_doh_strict", False)))
+        strict_check.setEnabled(use_local_check.isChecked())
+        use_local_check.toggled.connect(strict_check.setEnabled)
+        layout.addWidget(strict_check)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
@@ -2079,8 +2189,12 @@ class MainWindow(QMainWindow):
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
             preset_key = combo.currentData()
-            self.statusBar().showMessage("正在请求管理员权限配置加密 DNS (DoH)…")
-            self.worker.request_doh(preset_key)
+            self.statusBar().showMessage("正在启动并配置全系统加密 DNS (DoH)…")
+            self.worker.request_doh(
+                preset_key,
+                use_local_engine=use_local_check.isChecked(),
+                strict=strict_check.isChecked(),
+            )
 
     def confirm_reset_dns(self):
         reply = QMessageBox.question(
@@ -2303,7 +2417,7 @@ class MainWindow(QMainWindow):
                 text = str(result[key])
                 if "明文内网" in text:
                     val_item.setForeground(QColor("#c43838"))
-                elif "已开启 DoH" in text:
+                elif "已开启 DoH" in text or "已开启内置 DoH" in text:
                     val_item.setForeground(QColor("#178447"))
             self.diagnostics_table.setItem(row, 1, val_item)
         self.diagnostics_table.resizeRowsToContents()

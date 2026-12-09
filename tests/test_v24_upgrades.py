@@ -285,15 +285,15 @@ class PrivacyGuardTests(unittest.TestCase):
         reset_script = privacy_guard.build_reset_dhcp_dns_script(11)
         self.assertIn("-ResetServerAddresses", reset_script)
 
-    def test_windows_10_dns_audit_reports_browser_doh_guidance(self):
+    def test_windows_10_dns_audit_recommends_builtin_doh_engine(self):
         adapter_pub = {"guid": "11111111-1111-1111-1111-111111111111", "dns_servers": ["223.5.5.5", "223.6.6.6"]}
         with mock.patch.object(privacy_guard, "windows_supports_native_doh", return_value=False), \
              mock.patch.object(privacy_guard, "read_interface_doh_settings", return_value={}), \
              mock.patch.object(privacy_guard, "read_global_doh_templates", return_value={}):
             report = privacy_guard.inspect_adapter_dns_privacy(adapter_pub)
-        self.assertEqual(report["status"], "partial")
-        self.assertIn("Windows 10", report["summary"])
-        self.assertIn("Edge/Chrome", report["recommendation"])
+        self.assertEqual(report["status"], "warning")
+        self.assertIn("内置 DoH", report["summary"])
+        self.assertIn("127.0.0.53", report["recommendation"])
 
     def test_fake_ip_detection(self):
         self.assertTrue(privacy_guard.is_fake_ip("198.18.0.62"))

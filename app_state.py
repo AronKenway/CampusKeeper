@@ -26,6 +26,9 @@ DEFAULT_SETTINGS = {
     "idle_max_defer_minutes": 30,
     "adaptive_probe": True,
     "privacy_log_mode": False,
+    "local_doh_enabled": False,
+    "local_doh_preset": "alidns",
+    "local_doh_strict": False,
     "wired_interface_alias": "",
     "network_mode": "auto",
     "network_interface_alias": None,
@@ -112,6 +115,8 @@ class SettingsStore(JsonStore):
             value["client_role"] = "auto"
         value["lan_node_name"] = str(value.get("lan_node_name") or "").strip()[:32]
         value["lan_coop_secret"] = str(value.get("lan_coop_secret") or "").strip()[:64]
+        if value.get("local_doh_preset") not in ("alidns", "dnspod", "cloudflare"):
+            value["local_doh_preset"] = "alidns"
         for key in (
             "maintenance_enabled",
             "close_to_tray",
@@ -121,6 +126,8 @@ class SettingsStore(JsonStore):
             "idle_rotation_enabled",
             "adaptive_probe",
             "privacy_log_mode",
+            "local_doh_enabled",
+            "local_doh_strict",
         ):
             value[key] = bool(value.get(key, DEFAULT_SETTINGS[key]))
         value["wired_interface_alias"] = str(value.get("wired_interface_alias") or "")
