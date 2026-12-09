@@ -2,6 +2,28 @@
 
 $ErrorActionPreference = 'Stop'
 
+$UpgradeLogDir = Join-Path $env:LOCALAPPDATA 'CampusKeeper'
+if (-not (Test-Path -LiteralPath $UpgradeLogDir)) { New-Item -ItemType Directory -Path $UpgradeLogDir -Force | Out-Null }
+$UpgradeLogPath = Join-Path $UpgradeLogDir 'upgrade_last.log'
+
+function Write-UpgradeLog([string]$Text) {
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Text"
+    try { Add-Content -LiteralPath $UpgradeLogPath -Value $line -Encoding UTF8 } catch {}
+    Write-Host $Text
+}
+
+function Move-ItemWithRetry([string]$Source, [string]$Destination, [int]$Attempts = 12) {
+    for ($i = 1; $i -le $Attempts; $i++) {
+        try {
+            Move-Item -LiteralPath $Source -Destination $Destination
+            return
+        } catch {
+            if ($i -eq $Attempts) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
 function Get-ClientProcesses([string]$Executable) {
     Get-CimInstance Win32_Process -Filter "Name='CampusKeeper.exe'" |
         Where-Object { -not $Executable -or -not $_.ExecutablePath -or $_.ExecutablePath -eq $Executable }
@@ -83,7 +105,7 @@ try {
         $stamp = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
         $stage = (New-Item -ItemType Directory -Path (Join-Path $Target ".upgrade-stage-$stamp")).FullName
         $backup = (New-Item -ItemType Directory -Path (Join-Path $Target "CampusKeeper-backup-$stamp")).FullName
-        Write-Host '正在准备新版程序文件…'
+        Write-UpgradeLog "正在准备新版程序文件… Target=$Target WaitPid=$WaitPid"
         Copy-Item -LiteralPath $newExe -Destination $stage
         Copy-Item -LiteralPath $newInternal -Destination $stage -Recurse
         if (@(Get-ClientProcesses $exe).Count -gt 0) { throw '客户端重新启动了，请退出后重试。' }
@@ -95,25 +117,25 @@ try {
         $installedExe = $false
         $installedInternal = $false
         try {
-            # All moves are within the validated install folder, on one volume.
-            Move-Item -LiteralPath $exe -Destination $oldExe
-            Move-Item -LiteralPath $internal -Destination $oldInternal
-            Move-Item -LiteralPath $stagedInternal -Destination $internal
+            # Retry moves briefly in case Defender or OS holds a transient handle after exit.
+            Move-ItemWithRetry $exe $oldExe
+            Move-ItemWithRetry $internal $oldInternal
+            Move-ItemWithRetry $stagedInternal $internal
             $installedInternal = $true
-            Move-Item -LiteralPath $stagedExe -Destination $exe
+            Move-ItemWithRetry $stagedExe $exe
             $installedExe = $true
         } catch {
             try {
-                if ($installedExe) { Move-Item -LiteralPath $exe -Destination $stagedExe }
-                if ($installedInternal) { Move-Item -LiteralPath $internal -Destination $stagedInternal }
-                if (Test-Path -LiteralPath $oldInternal) { Move-Item -LiteralPath $oldInternal -Destination $internal }
-                if (Test-Path -LiteralPath $oldExe) { Move-Item -LiteralPath $oldExe -Destination $exe }
+                if ($installedExe) { Move-ItemWithRetry $exe $stagedExe 4 }
+                if ($installedInternal) { Move-ItemWithRetry $internal $stagedInternal 4 }
+                if (Test-Path -LiteralPath $oldInternal) { Move-ItemWithRetry $oldInternal $internal 4 }
+                if (Test-Path -LiteralPath $oldExe) { Move-ItemWithRetry $oldExe $exe 4 }
             } catch {
                 throw "自动恢复未完成。旧程序备份：$backup。$($_.Exception.Message)"
             }
             throw
         }
-        Remove-Item -LiteralPath $stage -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     } finally { $lock.Dispose() }
 
     $message = "升级完成。`n旧程序备份：$backup"
@@ -121,11 +143,25 @@ try {
         try { Start-Process -FilePath $exe -WorkingDirectory $Target }
         catch { $message += "`n请手动打开 CampusKeeper.exe：$($_.Exception.Message)" }
     }
-    Write-Host $message
+    Write-UpgradeLog $message
     if (-not $NonInteractive) { $null = [Windows.Forms.MessageBox]::Show($message, 'CampusKeeper 升级') }
 } catch {
     $message = "升级未完成：$($_.Exception.Message)"
+    Write-UpgradeLog $message
     [Console]::Error.WriteLine($message)
-    if (-not $NonInteractive) { $null = [Windows.Forms.MessageBox]::Show($message, 'CampusKeeper 升级') }
+    if ($WaitPid -gt 0 -and -not $NoLaunch) {
+        # Auto-update mode: never fail silently! Show error popup and relaunch old client if present.
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $null = [Windows.Forms.MessageBox]::Show(
+                "$message`n`n日志：$UpgradeLogPath`n如目录受权限限制，请从 GitHub 下载安装程序覆盖安装。",
+                'CampusKeeper 自动更新失败', 'OK', 'Warning')
+        } catch {}
+        if ($exe -and (Test-Path -LiteralPath $exe)) {
+            try { Start-Process -FilePath $exe -WorkingDirectory $Target } catch {}
+        }
+    } elseif (-not $NonInteractive) {
+        $null = [Windows.Forms.MessageBox]::Show($message, 'CampusKeeper 升级')
+    }
     exit 1
 }

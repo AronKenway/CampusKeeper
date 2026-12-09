@@ -57,7 +57,7 @@ from wifi_manager import NativeWifi, WifiError
 from wifi_page import WifiPage
 
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 ACTION_LABELS = {
     "rotate": "立即轮替", "reauth": "重新认证", "check": "立即检查",
     "diagnostics": "隐私与诊断", "update_driver": "检查并更新驱动",

@@ -271,26 +271,42 @@ def download_and_stage_upgrade(
         raise
 
 
-def launch_in_place_upgrade(upgrader_ps1: str, target_dir: str, current_pid: int) -> None:
-    """Spawn detached PowerShell in-place upgrader that waits for current_pid to exit."""
+def launch_in_place_upgrade(
+    upgrader_ps1: str,
+    target_dir: str,
+    current_pid: int,
+    *,
+    no_launch: bool = False,
+) -> subprocess.Popen:
+    """Spawn detached PowerShell in-place upgrader that waits for current_pid to exit.
+
+    IMPORTANT: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS on Windows;
+    doing so causes powershell.exe to exit immediately with code 0 without running
+    the script. CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP works reliably on
+    both Windows 10 and Windows 11.
+    """
     if os.name != "nt":
         raise UpdateError("一键原地更新仅支持 Windows 客户端")
-    creationflags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-    subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            upgrader_ps1,
-            "-Target",
-            target_dir,
-            "-NonInteractive",
-            "-WaitPid",
-            str(int(current_pid)),
-        ],
+    creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        upgrader_ps1,
+        "-Target",
+        target_dir,
+        "-NonInteractive",
+        "-WaitPid",
+        str(int(current_pid)),
+    ]
+    if no_launch:
+        cmd.append("-NoLaunch")
+    return subprocess.Popen(
+        cmd,
         cwd=os.path.dirname(upgrader_ps1),
+        stdin=subprocess.DEVNULL,
         creationflags=creationflags,
         close_fds=True,
     )

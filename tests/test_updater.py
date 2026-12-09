@@ -121,6 +121,43 @@ class UpdaterTests(unittest.TestCase):
         fake_event.accept.assert_called_once()
         fake_event.ignore.assert_not_called()
 
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell upgrader test")
+    def test_launch_in_place_upgrade_actually_replaces_files(self):
+        root = tempfile.mkdtemp(prefix="ck_e2e_upg_")
+        try:
+            target = os.path.join(root, "Client Dir")
+            os.makedirs(os.path.join(target, "_internal"), exist_ok=True)
+            with open(os.path.join(target, "CampusKeeper.exe"), "wb") as f:
+                f.write(b"OLD_EXE_v262")
+            with open(os.path.join(target, "_internal", "python311.dll"), "wb") as f:
+                f.write(b"OLD_DLL")
+
+            pkg = os.path.join(root, "pkg")
+            os.makedirs(os.path.join(pkg, "payload", "_internal"), exist_ok=True)
+            ps1_src = pathlib.Path(__file__).resolve().parents[1] / "upgrade_assets" / "Upgrade-CampusKeeper.ps1"
+            ps1_dst = os.path.join(pkg, "Upgrade-CampusKeeper.ps1")
+            # Write with single UTF-8 BOM just like build_upgrade.ps1
+            with open(ps1_dst, "w", encoding="utf-8-sig") as dst:
+                dst.write(ps1_src.read_text(encoding="utf-8-sig").lstrip("\ufeff"))
+            with open(os.path.join(pkg, "payload", "CampusKeeper.exe"), "wb") as f:
+                f.write(b"NEW_EXE_v271")
+            with open(os.path.join(pkg, "payload", "_internal", "python311.dll"), "wb") as f:
+                f.write(b"NEW_DLL")
+
+            proc = updater.launch_in_place_upgrade(ps1_dst, target, 999999, no_launch=True)
+            try:
+                rc = proc.wait(timeout=30)
+            except Exception:
+                proc.kill()
+                raise
+            self.assertEqual(rc, 0)
+            with open(os.path.join(target, "CampusKeeper.exe"), "rb") as f:
+                self.assertEqual(f.read(), b"NEW_EXE_v271")
+            backups = [n for n in os.listdir(target) if n.startswith("CampusKeeper-backup-")]
+            self.assertEqual(len(backups), 1)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
