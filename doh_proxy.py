@@ -262,7 +262,7 @@ class _DirectIPHTTPSConnection(http.client.HTTPSConnection):
     def connect(self):
         attempts: list[tuple[bool, float]] = []
         if self._source_ip and self._interface_index > 0 and os.name == "nt":
-            attempts.append((True, min(float(self.timeout), 2.5)))
+            attempts.append((True, min(float(self.timeout), 2.0)))
         attempts.append((False, float(self.timeout)))
 
         last_exc: Exception | None = None
@@ -309,7 +309,7 @@ class _DohUpstreamPool:
 
     def query(self, wire_query: bytes, timeout: float = 4.0) -> bytes:
         for attempt in range(2):
-            conn = self._borrow(timeout)
+            conn, from_idle = self._borrow(timeout)
             try:
                 conn.request(
                     "POST",
@@ -335,23 +335,27 @@ class _DohUpstreamPool:
                     conn.close()
                 except Exception:
                     pass
-                if attempt == 1:
+                # Only retry if we reused a possibly-stale Keep-Alive socket; don't double-dial a fresh timeout.
+                if (not from_idle) or attempt == 1:
                     raise
         raise RuntimeError("DoH query failed")
 
-    def _borrow(self, timeout: float) -> _DirectIPHTTPSConnection:
+    def _borrow(self, timeout: float) -> tuple[_DirectIPHTTPSConnection, bool]:
         with self._lock:
             if self._idle:
                 conn = self._idle.pop()
                 conn.timeout = timeout
-                return conn
-        return _DirectIPHTTPSConnection(
-            self.bootstrap_ip,
-            self.hostname,
-            timeout=timeout,
-            context=self.ssl_ctx,
-            source_ip=self.source_ip,
-            interface_index=self.interface_index,
+                return conn, True
+        return (
+            _DirectIPHTTPSConnection(
+                self.bootstrap_ip,
+                self.hostname,
+                timeout=timeout,
+                context=self.ssl_ctx,
+                source_ip=self.source_ip,
+                interface_index=self.interface_index,
+            ),
+            False,
         )
 
     def _release(self, conn: _DirectIPHTTPSConnection) -> None:
@@ -549,7 +553,7 @@ class LocalDohProxy:
         for pool in pools:
             pool.close_all()
 
-    def resolve_wire(self, query: bytes) -> bytes:
+    def resolve_wire(self, query: bytes, *, timeout: float = 4.0) -> bytes:
         """Resolve a raw DNS wire query using cache or upstream RFC 8484 DoH."""
         if len(query) < 12:
             return b""
@@ -571,7 +575,7 @@ class LocalDohProxy:
         last_exc = None
         for pool in pools:
             try:
-                resp = pool.query(query, timeout=4.0)
+                resp = pool.query(query, timeout=timeout)
                 if len(resp) >= 12:
                     resp = txid + resp[2:]
                     if q_key is not None:
@@ -593,10 +597,10 @@ class LocalDohProxy:
                 self._last_error = str(last_exc)
         return build_servfail_response(query)
 
-    def self_test(self, domain: str = "www.msftconnecttest.com") -> bool:
+    def self_test(self, domain: str = "www.msftconnecttest.com", *, timeout: float = 2.5) -> bool:
         """Verify end-to-end encrypted DoH resolution works before switching system DNS."""
         try:
-            resp = self.resolve_wire(build_test_query(domain))
+            resp = self.resolve_wire(build_test_query(domain), timeout=timeout)
             return len(resp) >= 12 and (resp[3] & 0x0F) == 0
         except Exception as exc:
             with self._lock:

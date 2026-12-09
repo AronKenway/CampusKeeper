@@ -57,7 +57,7 @@ from wifi_manager import NativeWifi, WifiError
 from wifi_page import WifiPage
 
 
-APP_VERSION = "2.7.2"
+APP_VERSION = "2.7.3"
 ACTION_LABELS = {
     "rotate": "立即轮替", "reauth": "重新认证", "check": "立即检查",
     "diagnostics": "隐私与诊断", "update_driver": "检查并更新驱动",
@@ -450,7 +450,18 @@ class MaintenanceWorker(QThread):
         self._idle_defer_started_at = None
         return False, None
 
-    def _authenticate(self, source_ip, accounts, state, rotate: bool, reason: str, *, settings: dict | None = None):
+    def _authenticate(
+        self,
+        source_ip,
+        accounts,
+        state,
+        rotate: bool,
+        reason: str,
+        *,
+        settings: dict | None = None,
+        interface_index: int | None = None,
+        dns_servers: list[str] | None = None,
+    ):
         cfg = settings or self.settings_store.load()
         previous_id = state.get("active_account_id") or ""
         if rotate and self._interrupted_account_id:
@@ -507,6 +518,8 @@ class MaintenanceWorker(QThread):
                     account.operator_text,
                     account.operator_value_hint,
                     driver_prechecked=True,
+                    interface_index=interface_index,
+                    dns_servers=dns_servers,
                 )
             except core.MaintenanceCancelled:
                 self._interrupted_account_id = account.id
@@ -1029,6 +1042,8 @@ class MaintenanceWorker(QThread):
                 state,
                 rotate=should_rotate,
                 reason=reason,
+                interface_index=interface.get("interface_index"),
+                dns_servers=interface.get("dns_servers"),
             )
             if ok:
                 self._health.reset_round_backoff()

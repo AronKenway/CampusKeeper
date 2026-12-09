@@ -168,6 +168,16 @@ class DohProxyTests(unittest.TestCase):
         self.assertIs(conn.sock, wrapped)
         ctx.wrap_socket.assert_called_once_with(fallback_sock, server_hostname="doh.360.cn")
 
+    def test_upstream_pool_does_not_double_dial_fresh_failed_connection(self):
+        pool = doh_proxy._DohUpstreamPool("223.5.5.5", "dns.alidns.com", "/dns-query", mock.Mock())
+        fresh_conn = mock.Mock()
+        fresh_conn.request.side_effect = TimeoutError("handshake timed out")
+
+        with mock.patch.object(pool, "_borrow", return_value=(fresh_conn, False)) as borrow_mock:
+            with self.assertRaises(TimeoutError):
+                pool.query(doh_proxy.build_test_query(), timeout=2.5)
+        self.assertEqual(borrow_mock.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

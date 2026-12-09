@@ -1025,6 +1025,7 @@ class PortalSessionState:
     title: str
     message: str
     username: str = ""
+    final_url: str = ""
 
 
 def extract_portal_uid(html_text: str) -> str:
@@ -1064,14 +1065,14 @@ def get_portal_session_state(source_ip: str = None, *, interface_index: int = No
 
     title_lowered = title.lower()
     if "登录页" in title_lowered or "login" in title_lowered:
-        return PortalSessionState(False, title, "门户等待登录")
+        return PortalSessionState(False, title, "门户等待登录", "", final_url)
     if "注销页" in title_lowered or "logout" in title_lowered:
-        return PortalSessionState(True, title, "门户存在已认证会话", uid)
+        return PortalSessionState(True, title, "门户存在已认证会话", uid, final_url)
     if "type=\"password\"" in lowered or "type='password'" in lowered:
-        return PortalSessionState(False, title, "门户等待登录")
+        return PortalSessionState(False, title, "门户等待登录", "", final_url)
     if status == 200 and "login" in lowered and "logout" not in lowered:
-        return PortalSessionState(False, title, "门户等待登录")
-    return PortalSessionState(None, title, f"无法识别认证门户状态：{final_url}")
+        return PortalSessionState(False, title, "门户等待登录", "", final_url)
+    return PortalSessionState(None, title, f"无法识别认证门户状态：{final_url}", "", final_url)
 
 
 def discover_portal_logout_url(source_ip: str = None, *, interface_index: int = None) -> str:
@@ -1137,6 +1138,7 @@ class BoundHTTPProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             else None
         )
         self.interface_index = interface_index
+        self.blocked_hosts: set[str] = set()
         self.closing = threading.Event()
         super().__init__(server_address, handler_class)
 
@@ -1267,12 +1269,17 @@ class BoundHTTPProxyHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if not self._is_host_allowed(parsed.hostname):
+            blocked_set = getattr(self.server, "blocked_hosts", None)
+            if isinstance(blocked_set, set) and len(blocked_set) < 20:
+                blocked_set.add(str(parsed.hostname).lower())
             logger.debug("已拦截非门户 HTTP 请求：%s", self.path)
             try:
                 self.send_error(403, "Blocked non-portal host")
             except OSError:
                 pass
             return
+
+        self.close_connection = True
 
         content_length = safe_int(self.headers.get("Content-Length"), default=0)
         body = self.rfile.read(content_length) if content_length > 0 else None
@@ -1707,7 +1714,9 @@ def selenium_login_account(
         if source_ip and BIND_BROWSER_LOGIN_TO_WIRED:
             try:
                 portal_host = (urllib.parse.urlparse(PORTAL_HOME_URL).hostname or "").strip().lower()
-                allowed = {portal_host} if portal_host else None
+                final_host = (urllib.parse.urlparse(portal_state.final_url or "").hostname or "").strip().lower()
+                allowed_set = {h for h in (portal_host, final_host) if h}
+                allowed = allowed_set or None
                 browser_proxy = WiredBrowserProxy(
                     source_ip,
                     allowed_hosts=allowed,
@@ -1719,7 +1728,7 @@ def selenium_login_account(
                     "已启用网卡绑定门户白名单代理：127.0.0.1:%s -> %s（仅放行 %s）",
                     browser_proxy.port,
                     source_ip,
-                    portal_host or "*",
+                    ", ".join(sorted(allowed_set)) if allowed_set else "*",
                 )
             except Exception as e:
                 logger.error("网卡绑定代理启动失败，取消登录以免认证到其他连接：%s", e)
@@ -1743,6 +1752,8 @@ def selenium_login_account(
         maintenance_wait(1.5)
 
         user_candidates = [
+            (By.CSS_SELECTOR, "input[name='DDDDD'][type='text']"),
+            (By.NAME, "DDDDD"),
             (By.NAME, "user_account"),
             (By.NAME, "username"),
             (By.NAME, "user"),
@@ -1753,6 +1764,8 @@ def selenium_login_account(
         ]
 
         pwd_candidates = [
+            (By.CSS_SELECTOR, "input[name='upass'][type='password']"),
+            (By.NAME, "upass"),
             (By.NAME, "user_password"),
             (By.NAME, "password"),
             (By.CSS_SELECTOR, "input[id*='pass']"),
@@ -1776,7 +1789,55 @@ def selenium_login_account(
         pwd_el = first_interactable_element(driver, pwd_candidates, wait_seconds=10)
 
         if user_el is None or pwd_el is None:
-            logger.error("没有找到可交互的账号框或密码框。")
+            # Some campus portals embed the login form inside an <iframe>.
+            try:
+                frames = driver.find_elements(By.TAG_NAME, "iframe")
+            except Exception:
+                frames = []
+            for frame in frames:
+                try:
+                    driver.switch_to.default_content()
+                    driver.switch_to.frame(frame)
+                    f_user = first_interactable_element(driver, user_candidates, wait_seconds=2)
+                    f_pwd = first_interactable_element(driver, pwd_candidates, wait_seconds=2)
+                    if f_user is not None and f_pwd is not None:
+                        user_el, pwd_el = f_user, f_pwd
+                        logger.info("已在门户 iframe 内定位到账号与密码输入框。")
+                        break
+                except Exception:
+                    continue
+            else:
+                try:
+                    driver.switch_to.default_content()
+                except Exception:
+                    pass
+
+        if user_el is None or pwd_el is None:
+            diag_url = ""
+            diag_title = ""
+            diag_body = ""
+            diag_inputs = 0
+            try:
+                diag_url = str(driver.current_url or "")
+                diag_title = str(driver.title or "")
+                diag_body = re.sub(r"\s+", " ", driver.find_element(By.TAG_NAME, "body").text or "").strip()[:180]
+                diag_inputs = len(driver.find_elements(By.TAG_NAME, "input"))
+            except Exception:
+                pass
+            blocked_extra = []
+            if browser_proxy is not None:
+                blocked_extra = sorted(
+                    h for h in getattr(browser_proxy.httpd, "blocked_hosts", set())
+                    if not any(s in h for s in ("microsoft.com", "bing.com", "msn.com", "msedge.net"))
+                )
+            logger.error(
+                "没有找到可交互的账号框或密码框（URL=%s，标题=%s，input数=%s，拦截=%s，页面摘要=%s）。",
+                diag_url or "-",
+                diag_title or "-",
+                diag_inputs,
+                ",".join(blocked_extra) if blocked_extra else "无",
+                diag_body or "空",
+            )
             return LoginResult(False, "portal_changed", "没有找到账号框或密码框")
 
         maintenance_checkpoint()
